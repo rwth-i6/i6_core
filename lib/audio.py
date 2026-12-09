@@ -86,14 +86,15 @@ def probe_audio(audio_file: str) -> tuple[float, int]:
     try:
         with sf.SoundFile(audio_file) as f:
             return f.frames / f.samplerate, f.channels
-    except RuntimeError:
+    except Exception:
         out = sp.check_output(
             ["ffprobe", "-v", "error", "-select_streams", "a:0"]
             + ["-show_entries", "format=duration:stream=channels", "-of", "json", audio_file],
             text=True,
         )
     info = json.loads(out)
-    return float(info["format"]["duration"]), int(info["streams"][0]["channels"])
+    # header-only files have no duration
+    return float(info["format"].get("duration", 0.0)), int(info["streams"][0]["channels"])
 
 
 def decode_audio(audio_file: str, *, sample_rate: int) -> np.ndarray:
