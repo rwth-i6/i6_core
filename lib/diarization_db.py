@@ -1,9 +1,10 @@
 """
 Speaker diarization results in the ASR results DB format of :mod:`i6_core.lib.asr_results_db`.
 
-Per recording, each speaker turn is one hypothesis segment without tokens, named `1`, `2`, ... in the order of the
-turns, with its start and end, the speaker `SpeakerInfo(id="<recording>_<speaker>", name="<speaker>")` (speaker ids
-are unique within the file) and the 1-based audio channel as segment property `channel`.
+Per recording, each speaker turn is one hypothesis segment without tokens, named `<recording>/1`, `<recording>/2`, ...
+in the order of the turns, with its start and end, the speaker `SpeakerInfo(id="<recording>_<speaker>",
+name="<speaker>")` (speaker ids are unique within the file) and the 1-based audio channel as segment property
+`channel`.
 """
 
 __all__ = ["turn_segments", "read_turns"]
@@ -26,7 +27,7 @@ def turn_segments(recording: str, turns: Sequence[tuple[str, int, float, float]]
     no_times = np.zeros(0, dtype=np.int64)
     return [
         HypothesisSegmentArrays(
-            name=str(i),
+            name=f"{recording}/{i}",
             tokens=[],
             starts_ms=no_times,
             ends_ms=no_times,
