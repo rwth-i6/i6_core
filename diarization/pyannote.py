@@ -4,9 +4,33 @@ Speaker diarization of whole recordings with pyannote pipelines.
 
 __all__ = ["PyannoteDiarizeRecordingsJob"]
 
+import os
+import time
+
 from sisyphus import tk
 
-from .base import DiarizeRecordingsJob
+from .base import DiarizeRecordingsJob, _synchronize
+
+_worker = {}
+
+
+def _init_worker(job: "PyannoteDiarizeRecordingsJob"):
+    _worker["job"] = job
+    _worker["pipeline"] = job._load_model()
+
+
+def _diarize_in_worker(key, stream) -> tuple:
+    """
+    :param stream: (T,) numpy audio
+    :return: `(key, diarized (speaker, start, end), seconds)`
+    """
+    import torch
+
+    _synchronize()
+    start_time = time.monotonic()
+    segments = _worker["job"]._diarize(_worker["pipeline"], torch.from_numpy(stream)[None])  # (T,) -> (1, T)
+    _synchronize()
+    return key, segments, time.monotonic() - start_time
 
 
 def _embed(model, waveforms, weights, *, bf16: bool):
@@ -66,9 +90,10 @@ def _get_embeddings(pipeline, file, binary_segmentations, exclude_overlap: bool 
 
 class PyannoteDiarizeRecordingsJob(DiarizeRecordingsJob):
     """
-    pyannote diarization of whole audio files, see `DiarizeRecordingsJob`. The pipeline is loaded from the
-    HuggingFace hub with the token of `huggingface_hub.get_token`. The audio is decoded at the pipeline's
-    sample rate. With `deduplicate_embeddings`, which assumes a WeSpeaker ResNet speaker embedding (as in
+    pyannote diarization of whole audio files, see `DiarizeRecordingsJob`. The pipeline is loaded from a local
+    copy or from the HuggingFace hub with the token of `huggingface_hub.get_token`. `num_workers` processes per task,
+    each with its own pipeline on the GPU, diarize one stream at a time, overlapping the CPU parts of the pipeline with
+    the GPU. With `deduplicate_embeddings`, which assumes a WeSpeaker ResNet speaker embedding (as in
     `pyannote/speaker-diarization-3.1` and `-community-1`), the embedding model runs once per chunk for
     all its local speakers instead of once per (chunk, speaker).
     """
@@ -76,28 +101,28 @@ class PyannoteDiarizeRecordingsJob(DiarizeRecordingsJob):
     def __init__(
         self,
         *,
-        audio_files: list[tk.Path],
+        files: tk.Path | list[tk.Path] | None,
         corpus_name: str,
         python_site_pkg: tk.Path,
         num_shards: int,
-        diarization_model: str = "pyannote/speaker-diarization-community-1",
+        diarization_model: str | tk.Path = "pyannote/speaker-diarization-community-1",
+        bliss_corpus: tk.Path | None = None,
         channel_check_seconds: float = 60.0,
         channel_max_correlation: float = 0.99,
         channel_min_rms_ratio: float = 0.01,
+        max_batch_cache_seconds: float = 9 * 3600.0,
+        num_probe_threads: int = 16,
+        num_decode_threads: int | None = None,
         deduplicate_embeddings: bool = True,
         embedding_bf16: bool = True,
         compile_embedding: bool = True,
         num_workers: int | None = None,
     ):
         """
-        :param audio_files: text files with one audio file path per line
-        :param corpus_name: name of the corpora
+        See `DiarizeRecordingsJob` for the other parameters.
+
         :param python_site_pkg: site-packages with pyannote.audio
-        :param num_shards: number of tasks and corpus files, at most the number of recordings
-        :param diarization_model: pyannote pipeline on the HuggingFace hub
-        :param channel_check_seconds: audio seconds used to decide whether the channels differ
-        :param channel_max_correlation: channels with a higher correlation are copies
-        :param channel_min_rms_ratio: channels with a lower rms ratio are copies
+        :param diarization_model: pyannote pipeline on the HuggingFace hub, or a local copy of it
         :param deduplicate_embeddings: one embedding forward per chunk for all its local speakers; needs a
             WeSpeaker ResNet embedding, False for other embeddings (pyannote's own `get_embeddings`)
         :param embedding_bf16: run the embedding ResNet in bf16 autocast (needs Ampere or newer and
@@ -110,21 +135,51 @@ class PyannoteDiarizeRecordingsJob(DiarizeRecordingsJob):
             "embedding_bf16 and compile_embedding need deduplicate_embeddings"
         )
         super().__init__(
-            audio_files=audio_files,
+            files=files,
             corpus_name=corpus_name,
             python_site_pkg=python_site_pkg,
             diarization_model=diarization_model,
             num_shards=num_shards,
+            bliss_corpus=bliss_corpus,
             channel_check_seconds=channel_check_seconds,
             channel_max_correlation=channel_max_correlation,
             channel_min_rms_ratio=channel_min_rms_ratio,
-            num_workers=num_workers,
+            max_batch_cache_seconds=max_batch_cache_seconds,
+            num_probe_threads=num_probe_threads,
+            num_decode_threads=num_decode_threads,
         )
         self.deduplicate_embeddings = deduplicate_embeddings
         self.embedding_bf16 = embedding_bf16
         self.compile_embedding = compile_embedding
+        self.num_workers = num_workers
 
-    def _load_pipeline(self):
+    def _num_workers(self) -> int:
+        return self.num_workers or max(1, min(self.rqmt["cpu"] - 1, 4))
+
+    def _diarize_streams(self, streams):
+        import multiprocessing
+        from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
+
+        num_workers = self._num_workers()
+        # inherited by the spawned workers, avoids CPU oversubscription
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ[var] = str(max(1, self.rqmt["cpu"] // num_workers))
+        with ProcessPoolExecutor(
+            num_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(self,),
+        ) as pool:
+            running = set()
+            for key, stream in streams:
+                # numpy: torch tensors would be passed through the limited shared memory
+                running.add(pool.submit(_diarize_in_worker, key, stream.numpy()))
+                if len(running) >= 2 * num_workers:
+                    done, running = wait(running, return_when=FIRST_COMPLETED)
+                    yield from (future.result() for future in done)
+            yield from (future.result() for future in as_completed(running))
+
+    def _load_model(self):
         import functools
         import sys
         import types
@@ -134,7 +189,12 @@ class PyannoteDiarizeRecordingsJob(DiarizeRecordingsJob):
         from huggingface_hub import get_token
         from pyannote.audio import Pipeline
 
-        pipeline = Pipeline.from_pretrained(self.diarization_model, token=get_token()).to(torch.device("cuda"))
+        if isinstance(self.diarization_model, tk.Path):
+            pipeline = Pipeline.from_pretrained(self.diarization_model.get_path())
+        else:
+            pipeline = Pipeline.from_pretrained(self.diarization_model, token=get_token())
+        pipeline = pipeline.to(torch.device("cuda"))
+        assert pipeline._audio.sample_rate == self.sample_rate, pipeline._audio.sample_rate
         if not self.deduplicate_embeddings:
             return pipeline
         model = getattr(pipeline._embedding, "model_", None)
@@ -147,9 +207,10 @@ class PyannoteDiarizeRecordingsJob(DiarizeRecordingsJob):
         pipeline.get_embeddings = types.MethodType(functools.partial(_get_embeddings, embed=embed), pipeline)
         return pipeline
 
-    def _sample_rate(self, pipeline) -> int:
-        return pipeline._audio.sample_rate
-
     def _diarize(self, pipeline, stream) -> list[tuple[str, float, float]]:
-        output = pipeline({"waveform": stream, "sample_rate": pipeline._audio.sample_rate})
+        """
+        :param stream: (1, T) at `sample_rate`
+        :return: the diarized `(speaker, start, end)`
+        """
+        output = pipeline({"waveform": stream, "sample_rate": self.sample_rate})
         return [(str(speaker), float(turn.start), float(turn.end)) for turn, speaker in output.speaker_diarization]
