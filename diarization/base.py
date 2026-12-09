@@ -4,9 +4,12 @@ Speaker diarization of whole recordings, independent of the diarization model.
 
 __all__ = ["DiarizeRecordingsJob"]
 
-import contextlib
 import json
+import logging
 import os
+import pathlib
+from collections.abc import Iterator
+from typing import Any
 
 from sisyphus import Job, Task, tk
 
@@ -44,93 +47,77 @@ def _synchronize():
         torch.cuda.synchronize()
 
 
-_worker = {}
-
-
-def _init_worker(job: "DiarizeRecordingsJob"):
-    _worker["job"] = job
-    _worker["pipeline"] = job._load_pipeline()
-
-
-def _process_in_worker(recording: tuple[str, str]) -> tuple[str, dict]:
-    """
-    :param recording: `(name, audio file)`
-    :return: see `DiarizeRecordingsJob._process`
-    """
-    name, audio_file = recording
-    return _worker["job"]._process(name, audio_file, pipeline=_worker["pipeline"])
-
-
-@contextlib.contextmanager
-def _written_locally(path: str):
-    """
-    :return: a path on local storage whose file is moved to `path` if the context exits without error
-    """
-    import shutil
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = os.path.join(tmp_dir, os.path.basename(path))
-        yield tmp_path
-        shutil.move(tmp_path, f"{path}.tmp")
-        os.replace(f"{path}.tmp", path)
-
-
 class DiarizeRecordingsJob(Job):
     """
-    Diarization of whole audio files, decoded with ffmpeg (ffmpeg and ffprobe must be on the `PATH`).
-    Channels carrying different signals (see `distinct_channels`) are diarized separately as tracks
-    `0`, `1`, ..., other files as their downmix (track None).
+    Diarization of whole audio files, decoded with torchcodec or the ffmpeg CLI (see `decode_audio`). Channels
+    carrying different signals (see `distinct_channels`) are diarized separately as tracks `0`, `1`, ..., other files
+    as their downmix (track None).
 
-    The recordings, named by the audio file name without extension, are sorted by name and cut into
-    `num_shards` contiguous shards of equal size (up to one), one task each. Per shard the task writes
-    `diarization.<shard>.db`, the turns in the format of `i6_core.lib.diarization_db` (channel `track + 1`,
-    1 for the downmix, speaker `ch<channel>_<speaker>`), status `EMPTY` and no turns for audio shorter than a
-    second, and the recording properties `channels`, `tracks` and, unless empty, `t_diarization` (seconds).
-    `corpus.<shard>.xml.gz` holds one segment per turn with the same name, its `track` and speaker
-    `<name>_ch<channel>_<speaker>`, without orth. The diarized recordings are collected in part DBs in the work
-    dir, each written after at most `part_max_recordings` recordings or `part_max_seconds`, so that an
-    interrupted shard resumes. Each task diarizes `num_workers` recordings at a time in separate processes, overlapping the
-    CPU parts of the pipeline with the GPU. Subclasses implement `_load_pipeline`, `_sample_rate` and `_diarize`.
+    The recordings, sorted by name, are cut into `num_shards` contiguous shards of equal size (up to one), one task
+    each. Per shard the task writes `diarization.<shard>.db`, the turns in the format of `i6_core.lib.diarization_db`
+    (channel `track + 1`, 1 for the downmix, speaker `ch<channel>_<speaker>`), status `EMPTY` and no turns for audio
+    shorter than `min_seconds`, and the recording properties `channels`, `tracks` and, unless empty, `t_diarization`
+    (seconds). `corpus.<shard>.xml.gz` holds one segment per turn, named by the number of the turn, with its `track`
+    and speaker `<name>_ch<channel>_<speaker>`, without orth.
+
+    A task cuts its recordings into windows of at most half of `max_batch_cache_seconds` (duration times channels,
+    probed by `num_probe_threads` threads ahead of the windows); `num_decode_threads` threads decode the next window
+    while the current one is diarized. The streams, one per track, are diarized by `_diarize_streams`, which
+    subclasses implement with the scheduling their model needs. The diarized recordings are collected in part DBs in
+    the work dir, each written once a window is done or after at most `part_max_recordings` recordings or
+    `part_max_seconds`, so that an interrupted shard resumes.
     """
 
+    sample_rate = 16000
+    min_seconds = 1.0
     part_max_recordings = 1000
     part_max_seconds = 600.0
 
     def __init__(
         self,
         *,
-        audio_files: list[tk.Path],
+        files: tk.Path | list[tk.Path] | None,
         corpus_name: str,
         python_site_pkg: tk.Path,
-        diarization_model: str,
+        diarization_model: str | tk.Path,
         num_shards: int,
+        bliss_corpus: tk.Path | None = None,
         channel_check_seconds: float = 60.0,
         channel_max_correlation: float = 0.99,
         channel_min_rms_ratio: float = 0.01,
-        num_workers: int | None = None,
+        max_batch_cache_seconds: float = 9 * 3600.0,
+        num_probe_threads: int = 16,
+        num_decode_threads: int | None = None,
     ):
         """
-        :param audio_files: text files with one audio file path per line
+        :param files: audio files, or a text file with one audio file path per line, the recordings named by the file
+            name without extension; None for the recordings of `bliss_corpus`
         :param corpus_name: name of the corpora
         :param python_site_pkg: site-packages with the diarization toolkit
-        :param diarization_model: model on the HuggingFace hub
+        :param diarization_model: model on the HuggingFace hub, or a local copy of it
         :param num_shards: number of tasks and corpus files, at most the number of recordings
+        :param bliss_corpus: corpus whose recordings (incl. subcorpora) are diarized if `files` is None
         :param channel_check_seconds: audio seconds used to decide whether the channels differ
         :param channel_max_correlation: channels with a higher correlation are copies
         :param channel_min_rms_ratio: channels with a lower rms ratio are copies
-        :param num_workers: processes per task, each with its own pipeline on the GPU and `cpu // num_workers`
-            CPU threads; None for one less than the `cpu` of the rqmt, at most 4
+        :param max_batch_cache_seconds: decoded audio held in memory at once, in seconds times channels; the
+            current and the next window hold half of it each
+        :param num_probe_threads: threads reading the durations and channels of the audio files
+        :param num_decode_threads: audio decoding threads per task; None for the `cpu` of the rqmt
         """
-        self.audio_files = audio_files
+        assert (files is None) != (bliss_corpus is None), "either files or bliss_corpus needed"
+        self.files = files
         self.corpus_name = corpus_name
         self.python_site_pkg = python_site_pkg
         self.diarization_model = diarization_model
         self.num_shards = num_shards
+        self.bliss_corpus = bliss_corpus
         self.channel_check_seconds = channel_check_seconds
         self.channel_max_correlation = channel_max_correlation
         self.channel_min_rms_ratio = channel_min_rms_ratio
-        self.num_workers = num_workers
+        self.max_batch_cache_seconds = max_batch_cache_seconds
+        self.num_probe_threads = num_probe_threads
+        self.num_decode_threads = num_decode_threads
 
         self.out_dbs = {i: self.output_path(f"diarization.{i}.db") for i in range(1, num_shards + 1)}
         self.out_corpora = {i: self.output_path(f"corpus.{i}.xml.gz") for i in range(1, num_shards + 1)}
@@ -142,19 +129,35 @@ class DiarizeRecordingsJob(Job):
         yield Task("run", resume="run", rqmt=self.rqmt, args=range(1, self.num_shards + 1))
         yield Task("summarize", mini_task=True)
 
+    def _model_name(self) -> str:
+        """
+        :return: the hub name or the path of the model
+        """
+        if isinstance(self.diarization_model, tk.Path):
+            return self.diarization_model.get_path()
+        return self.diarization_model
+
     def _recordings(self) -> list[tuple[str, str]]:
         """
         :return: `(name, audio file)` per recording, sorted by name
         """
-        from i6_core.util import uopen
+        if self.files is None:
+            import i6_core.lib.corpus as libcorpus
 
-        audio_files = []
-        for audio_list in self.audio_files:
-            with uopen(audio_list, "rt") as f:
-                audio_files += [line.strip() for line in f if line.strip()]
-        names = [os.path.splitext(os.path.basename(f))[0] for f in audio_files]
-        assert len(set(names)) == len(names), "audio file names are not unique"
-        return sorted(zip(names, audio_files))
+            corpus = libcorpus.Corpus()
+            corpus.load(self.bliss_corpus.get_path())
+            recordings = [(recording.name, recording.audio) for recording in corpus.all_recordings()]
+        else:
+            if isinstance(self.files, tk.Path):
+                from i6_core.util import uopen
+
+                with uopen(self.files, "rt") as f:
+                    audio_files = [line.strip() for line in f if line.strip()]
+            else:
+                audio_files = [f.get_path() for f in self.files]
+            recordings = [(pathlib.Path(f).stem, f) for f in audio_files]
+        assert len({name for name, _ in recordings}) == len(recordings), "recording names are not unique"
+        return sorted(recordings)
 
     def _shard(self, task_id: int) -> list[tuple[str, str]]:
         """
@@ -165,22 +168,11 @@ class DiarizeRecordingsJob(Job):
         assert n >= self.num_shards, f"{n} recordings for num_shards={self.num_shards}"
         return recordings[(task_id - 1) * n // self.num_shards : task_id * n // self.num_shards]
 
-    def _load_pipeline(self):
+    def _diarize_streams(self, streams: Iterator[tuple[Any, Any]]) -> Iterator[tuple[Any, list, float]]:
         """
-        :return: the diarization pipeline on the GPU, passed to `_diarize`
-        """
-        raise NotImplementedError
-
-    def _sample_rate(self, pipeline) -> int:
-        """
-        :return: the sample rate the pipeline expects
-        """
-        raise NotImplementedError
-
-    def _diarize(self, pipeline, stream) -> list[tuple[str, float, float]]:
-        """
-        :param stream: (1, T) at `_sample_rate`
-        :return: the diarized `(speaker, start, end)`
+        :param streams: `(key, (T,) audio at sample_rate)` per stream, decoded as they are taken
+        :return: yields `(key, diarized (speaker, start, end), seconds)` per stream in any order, seconds being
+            the time the model took for the stream
         """
         raise NotImplementedError
 
@@ -194,33 +186,115 @@ class DiarizeRecordingsJob(Job):
             "min_rms_ratio": self.channel_min_rms_ratio,
         }
 
-    def _num_workers(self) -> int:
-        return self.num_workers or max(1, min(self.rqmt["cpu"] - 1, 4))
-
-    def _set_num_threads(self, num_workers: int):
-        # inherited by the spawned workers, avoids CPU oversubscription
-        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-            os.environ[var] = str(max(1, self.rqmt["cpu"] // num_workers))
-
     def run(self, task_id: int):
+        from i6_core.lib.asr_results_db_parts import ASRResultsDBParts
+
         shard = self._shard(task_id)
-        self._load_db_parts(task_id)
-        self._diarize_shard([r for r in shard if r[0] not in self._db_written])
-        self._flush_db_part()
-        self._merge_db_parts(task_id, shard)
+        # tasks run in the job dir, work_path() is relative to the setup
+        parts = ASRResultsDBParts(
+            os.path.join("work", "db_parts", str(task_id)),
+            max_recordings=self.part_max_recordings,
+            max_seconds=self.part_max_seconds,
+        )
+        self._diarize_recordings([r for r in shard if r[0] not in parts.written], parts)
+        parts.flush()
+        meta = {"job": type(self).__name__, "model": self._model_name()}
+        parts.merge(self.out_dbs[task_id].get_path(), [name for name, _ in shard], meta=meta)
+        self._write_corpus(task_id, shard)
 
-    def _diarize_shard(self, shard: list[tuple[str, str]]):
+    def _windows(self, recordings: list[tuple[str, str]], probes) -> Iterator[list[tuple[str, str]]]:
         """
-        :param shard: `(name, audio file)` of the recordings not yet diarized
+        :param probes: `(duration, channels)` per recording, in order
+        :return: the recordings in order, cut into windows of at most half of `max_batch_cache_seconds` in seconds
+            times channels
         """
-        import multiprocessing
+        window, seconds = [], 0.0
+        for recording, (duration, num_channels) in zip(recordings, probes):
+            if window and seconds + duration * num_channels > self.max_batch_cache_seconds / 2:
+                yield window
+                window, seconds = [], 0.0
+            window.append(recording)
+            seconds += duration * num_channels
+        if window:
+            yield window
 
-        num_workers = self._num_workers()
-        self._set_num_threads(num_workers)
-        with multiprocessing.get_context("spawn").Pool(num_workers, _init_worker, (self,)) as pool:
-            for n, (name, result) in enumerate(pool.imap_unordered(_process_in_worker, shard)):
-                self._add_db_recording(name, result)
-                print(f"[{n + 1}/{len(shard)}] {name}", flush=True)
+    def _diarize_recordings(self, recordings: list[tuple[str, str]], parts):
+        """
+        :param recordings: `(name, audio file)` of the recordings not yet diarized
+        :param parts: `ASRResultsDBParts` the diarized recordings are added to
+        """
+        import functools
+        from concurrent.futures import ThreadPoolExecutor
+
+        from i6_core.lib.audio import probe_audio
+
+        probe_pool = ThreadPoolExecutor(self.num_probe_threads)
+        decode_pool = ThreadPoolExecutor(self.num_decode_threads or self.rqmt["cpu"])
+        load = functools.partial(_load_streams, sample_rate=self.sample_rate, **self._channel_kwargs())
+        pending = {}  # {name: recording with streams not yet diarized}
+        window_remaining = {}  # {window index: recordings not yet diarized}
+        num_done = 0
+
+        def finish(name: str, entry: dict, segments: list | None):
+            nonlocal num_done
+            result = self._result(
+                name, entry["audio_file"], **entry["kwargs"], segments=segments, seconds=entry["seconds"]
+            )
+            parts.add(name, **result)
+            num_done += 1
+            w = entry["window"]
+            window_remaining[w] -= 1
+            if window_remaining[w] == 0:
+                del window_remaining[w]
+                parts.flush()
+                logging.info(f"window {w + 1} done, {num_done}/{len(recordings)} recordings diarized")
+
+        def streams(windows, window, loading):
+            w = 0
+            while window is not None:
+                loaded = [future.result() for future in loading]
+                next_window = next(windows, None)
+                loading = [decode_pool.submit(load, audio_file) for _, audio_file in next_window or []]
+                window_remaining[w] = len(window)
+                for (name, audio_file), (num_channels, tracks, recording_streams) in zip(window, loaded):
+                    duration = recording_streams.shape[-1] / self.sample_rate
+                    entry = {
+                        "window": w,
+                        "audio_file": audio_file,
+                        "kwargs": {"duration": duration, "num_channels": num_channels, "tracks": tracks},
+                        "segments": [None] * len(tracks),
+                        "remaining": len(tracks),
+                        "seconds": 0.0,
+                    }
+                    if duration < self.min_seconds:
+                        finish(name, entry, None)
+                        continue
+                    pending[name] = entry
+                    for k, stream in enumerate(recording_streams):
+                        yield (name, k), stream
+                loaded = None
+                window = next_window
+                w += 1
+
+        try:
+            windows = self._windows(
+                recordings, probe_pool.map(probe_audio, [audio_file for _, audio_file in recordings])
+            )
+            # the first window is decoded while the subclass loads its model
+            window = next(windows, None)
+            loading = [decode_pool.submit(load, audio_file) for _, audio_file in window or []]
+            for (name, k), segments, seconds in self._diarize_streams(streams(windows, window, loading)):
+                entry = pending[name]
+                entry["segments"][k] = segments
+                entry["seconds"] += seconds
+                entry["remaining"] -= 1
+                if entry["remaining"] == 0:
+                    del pending[name]
+                    finish(name, entry, entry["segments"])
+            assert not pending and not window_remaining, f"{len(pending)} recordings not finished"
+        finally:
+            probe_pool.shutdown(cancel_futures=True)
+            decode_pool.shutdown(cancel_futures=True)
 
     def _result(
         self,
@@ -235,7 +309,7 @@ class DiarizeRecordingsJob(Job):
     ) -> dict:
         """
         :param tracks: the track per stream, None for the downmix
-        :param segments: the diarized `(speaker, start, end)` per stream, None for audio shorter than a second
+        :param segments: the diarized `(speaker, start, end)` per stream, None for audio shorter than `min_seconds`
         :param seconds: the time the diarization took
         :return: the keyword arguments of `ASRResultsDBWriter.add_recording_arrays` for the recording
         """
@@ -256,118 +330,18 @@ class DiarizeRecordingsJob(Job):
         result["properties"]["t_diarization"] = seconds
         return {**result, "segments": turn_segments(name, turns)}
 
-    def _process(self, name: str, audio_file: str, *, pipeline) -> tuple[str, dict]:
+    def _write_corpus(self, task_id: int, shard: list[tuple[str, str]]):
         """
-        :return: the name and `_result` of the recording
-        """
-        import time
-
-        sample_rate = self._sample_rate(pipeline)
-        num_channels, tracks, streams = _load_streams(audio_file, sample_rate=sample_rate, **self._channel_kwargs())
-        duration = streams.shape[-1] / sample_rate
-        kwargs = {"duration": duration, "num_channels": num_channels, "tracks": tracks}
-        if streams.shape[-1] < sample_rate:
-            return name, self._result(name, audio_file, **kwargs, segments=None, seconds=0.0)
-        _synchronize()
-        start_time = time.monotonic()
-        segments = [self._diarize(pipeline, stream[None]) for stream in streams]  # (T,) -> (1, T) per stream
-        _synchronize()
-        return name, self._result(name, audio_file, **kwargs, segments=segments, seconds=time.monotonic() - start_time)
-
-    def _db_parts_dir(self, task_id: int) -> str:
-        # tasks run in the job dir, work_path() is relative to the setup
-        return os.path.join("work", "db_parts", str(task_id))
-
-    def _load_db_parts(self, task_id: int):
-        """
-        Notes the recordings in the parts written by earlier attempts of the task, and removes unfinished parts.
-        """
-        from i6_core.lib.asr_results_db import ASRResultsDBReader
-
-        self._db_task_id = task_id
-        self._db_written, self._db_pending, self._db_pending_since = set(), [], None
-        parts_dir = self._db_parts_dir(task_id)
-        os.makedirs(parts_dir, exist_ok=True)
-        for file in sorted(os.listdir(parts_dir)):
-            path = os.path.join(parts_dir, file)
-            if not file.endswith(".db"):
-                os.remove(path)
-                continue
-            with ASRResultsDBReader(path) as reader:
-                self._db_written.update(reader.recording_names())
-        if self._db_written:
-            print(f"{len(self._db_written)} recordings diarized by an earlier attempt", flush=True)
-
-    def _add_db_recording(self, name: str, result: dict):
-        """
-        :param result: see `_result`; kept until the next part is written
-        """
-        import time
-
-        self._db_pending.append((name, result))
-        if self._db_pending_since is None:
-            self._db_pending_since = time.monotonic()
-        if (
-            len(self._db_pending) >= self.part_max_recordings
-            or time.monotonic() - self._db_pending_since >= self.part_max_seconds
-        ):
-            self._flush_db_part()
-
-    def _flush_db_part(self):
-        """
-        Writes the pending recordings to a new part.
-        """
-        from i6_core.lib.asr_results_db import ASRResultsDBWriter
-
-        if not self._db_pending:
-            return
-        parts_dir = self._db_parts_dir(self._db_task_id)
-        path = os.path.join(parts_dir, f"part.{len(os.listdir(parts_dir)):06d}.db")
-        assert not os.path.exists(path), path
-        with _written_locally(path) as local_path, ASRResultsDBWriter(local_path, codec="none") as writer:
-            for name, result in self._db_pending:
-                writer.add_recording_arrays(name, **result)
-        self._db_written.update(name for name, _ in self._db_pending)
-        self._db_pending, self._db_pending_since = [], None
-
-    def _merge_db_parts(self, task_id: int, shard: list[tuple[str, str]]):
-        """
-        Writes the DB and the corpus of the shard from the parts, the recordings in the order of the shard.
+        Writes the corpus of the shard from its DB, the recordings in the order of the shard.
         """
         import i6_core.lib.corpus as libcorpus
-        from i6_core.lib.asr_results_db import ASRResultsDBReader, ASRResultsDBWriter
+        from i6_core.lib.asr_results_db import ASRResultsDBReader
 
-        parts_dir = self._db_parts_dir(task_id)
-        readers = [ASRResultsDBReader(os.path.join(parts_dir, file)) for file in sorted(os.listdir(parts_dir))]
-        try:
-            part_of = {name: reader for reader in readers for name in reader.recording_names()}
-            missing = [name for name, _ in shard if name not in part_of]
-            assert not missing, f"{len(missing)} recordings were not diarized, e.g. {missing[:3]}"
-            audio_root = os.path.commonpath([os.path.dirname(os.path.abspath(f)) for _, f in shard])
-
-            bliss_corpus = libcorpus.Corpus()
-            bliss_corpus.name = self.corpus_name
-            meta = {"job": type(self).__name__, "model": self.diarization_model}
-            with (
-                _written_locally(self.out_dbs[task_id].get_path()) as local_path,
-                ASRResultsDBWriter(local_path, append=False, meta=meta, audio_root=audio_root) as writer,
-            ):
-                # one recording at a time: all of them may not fit into memory
-                for name, audio_file in shard:
-                    recording = part_of[name].get_recording_arrays(name)
-                    writer.add_recording_arrays(
-                        name,
-                        recording.segments,
-                        path=recording.path,
-                        status=recording.status,
-                        error=recording.error,
-                        duration=recording.duration,
-                        properties=recording.properties,
-                    )
-                    self._add_bliss_recording(bliss_corpus, recording, audio_file=audio_file)
-        finally:
-            for reader in readers:
-                reader.close()
+        bliss_corpus = libcorpus.Corpus()
+        bliss_corpus.name = self.corpus_name
+        with ASRResultsDBReader(self.out_dbs[task_id].get_path()) as reader:
+            for name, audio_file in shard:
+                self._add_bliss_recording(bliss_corpus, reader.get_recording_arrays(name), audio_file=audio_file)
         corpus_path = self.out_corpora[task_id].get_path()
         bliss_corpus.dump(corpus_path + ".tmp.xml.gz")
         os.replace(corpus_path + ".tmp.xml.gz", corpus_path)
@@ -394,7 +368,7 @@ class DiarizeRecordingsJob(Job):
                 track=turn.properties["channel"] - 1 if tracked else None,
                 speaker_name=turn.speaker.id,
             )
-            segment.name = turn.name
+            segment.name = turn.name.rsplit("/", 1)[-1]  # `<recording>/<n>` -> `<n>`
             bliss_recording.add_segment(segment)
         bliss_corpus.add_recording(bliss_recording)
 
@@ -429,7 +403,7 @@ class DiarizeRecordingsJob(Job):
                     num_speakers[speakers] += count
         audio = audio_ms / 1000
         summary = {
-            "model": self.diarization_model,
+            "model": self._model_name(),
             "recordings": sum(statuses.values()),
             "empty_recordings": statuses["EMPTY"],
             "recordings_per_channels_and_tracks": dict(sorted(channels_to_tracks.items())),
