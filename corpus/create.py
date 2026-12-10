@@ -1,11 +1,13 @@
 __all__ = ["AudioFilesToCorpusJob", "WriteCorpusJob"]
 
+from collections import Counter
 import json
-import os
+import pathlib
 
 from sisyphus import Job, Task, tk
 
 import i6_core.lib.corpus as libcorpus
+from i6_core.util import uopen
 
 
 class WriteCorpusJob(Job):
@@ -25,30 +27,50 @@ class WriteCorpusJob(Job):
         self.corpus.dump(self.out_corpus_file.get_path())
 
 
+def _init_probe_worker():
+    """
+    One thread per worker process, of which there is one per cpu.
+    """
+    try:
+        import torch
+    except ImportError:
+        return
+    torch.set_num_threads(1)
+
+
 def _probe_tracks(args: tuple[str, dict]) -> tuple[float, int, list[int | None]] | str:
     """
     :return: duration, number of channels and the tracks of the file, or the error if it cannot be decoded
     """
-    from i6_core.lib.audio import decode_audio, distinct_channels
+    from i6_core.lib.audio import audio_info, decode_audio, distinct_channels
 
     audio_file, channel_kwargs = args
     try:
-        wav = decode_audio(audio_file, sample_rate=channel_kwargs["sample_rate"])  # (T, C)
+        duration, num_channels = audio_info(audio_file)
+        if duration <= 0.0 or num_channels == 1:
+            return duration, num_channels, [None]
+        wav = decode_audio(
+            audio_file, sample_rate=channel_kwargs["sample_rate"], max_seconds=channel_kwargs["max_seconds"]
+        )  # (T, C)
     except Exception as e:
-        return str(e)
-    num_channels = wav.shape[1]
+        return f"{type(e).__name__}: {e}"
     tracks = list(range(num_channels)) if distinct_channels(wav, **channel_kwargs) > 1 else [None]
-    return wav.shape[0] / channel_kwargs["sample_rate"], num_channels, tracks
+    return duration, num_channels, tracks
 
 
 class AudioFilesToCorpusJob(Job):
     """
     Bliss corpus of one recording per audio file, named by the file name without extension, with one
     segment `1`, `2`, ... per channel covering the whole file and its `track`, or one segment without
-    `track` (the downmix) for mono audio and channels that are copies (see `distinct_channels`).
+    `track` (the downmix) for mono audio and channels that are copies (see `distinct_channels`), which
+    includes a silent channel next to a non-silent one; the downmix then has half the level.
+
+    The duration is read from the file header (see `audio_info`) and only the first
+    `channel_check_seconds` are decoded, so long files need little memory.
 
     `corpus.xml.gz` holds the recordings sorted by name, `summary.json` the recordings, hours, tracks
-    and the files that could not be decoded or are empty, which are left out.
+    and the files that could not be decoded or are empty, which are left out. The job fails, after writing
+    `summary.json`, if no file could be decoded.
     """
 
     sample_rate = 16000
@@ -56,14 +78,14 @@ class AudioFilesToCorpusJob(Job):
     def __init__(
         self,
         *,
-        audio_files: list[tk.Path],
+        audio_files: tk.Path | list[tk.Path],
         corpus_name: str,
         channel_check_seconds: float = 60.0,
         channel_max_correlation: float = 0.99,
         channel_min_rms_ratio: float = 0.01,
     ):
         """
-        :param audio_files: text files with one audio file path per line
+        :param audio_files: the audio files, or a text file (optionally gzipped) with one audio file path per line
         :param corpus_name: name of the corpus
         :param channel_check_seconds: audio seconds used to decide whether the channels differ
         :param channel_max_correlation: channels with a higher correlation are copies
@@ -83,24 +105,31 @@ class AudioFilesToCorpusJob(Job):
     def tasks(self):
         yield Task("run", rqmt=self.rqmt)
 
+    def _recordings(self) -> list[tuple[str, str]]:
+        """
+        :return: (name, audio file) per recording, sorted by name
+        """
+        if isinstance(self.audio_files, tk.Path):
+            with uopen(self.audio_files, "rt") as f:
+                audio_files = [line.strip() for line in f if line.strip()]
+        else:
+            audio_files = [str(f) for f in self.audio_files]
+        recordings = [(pathlib.Path(f).stem, f) for f in audio_files]
+        duplicates = sorted(name for name, count in Counter(name for name, _ in recordings).items() if count > 1)
+        assert not duplicates, f"audio file names are not unique: {duplicates[:10]}"
+        return sorted(recordings)
+
     def run(self):
         from concurrent.futures import ProcessPoolExecutor
 
-        audio_files = []
-        for audio_list in self.audio_files:
-            with open(audio_list.get_path(), "rt") as f:
-                audio_files += [line.strip() for line in f if line.strip()]
-        names = [os.path.splitext(os.path.basename(f))[0] for f in audio_files]
-        assert len(set(names)) == len(names), "audio file names are not unique"
-        recordings = sorted(zip(names, audio_files))
-
+        recordings = self._recordings()
         channel_kwargs = {
             "sample_rate": self.sample_rate,
             "max_seconds": self.channel_check_seconds,
             "max_correlation": self.channel_max_correlation,
             "min_rms_ratio": self.channel_min_rms_ratio,
         }
-        with ProcessPoolExecutor(self.rqmt["cpu"]) as executor:
+        with ProcessPoolExecutor(self.rqmt["cpu"], initializer=_init_probe_worker) as executor:
             probes = executor.map(
                 _probe_tracks, [(audio_file, channel_kwargs) for _, audio_file in recordings], chunksize=64
             )
@@ -132,3 +161,4 @@ class AudioFilesToCorpusJob(Job):
         c.dump(self.out_corpus.get_path())
         with open(self.out_summary.get_path(), "wt") as f:
             json.dump(summary, f, indent=2)
+        assert summary["recordings"] > 0, f"no audio file could be decoded, see {self.out_summary.get_path()}"

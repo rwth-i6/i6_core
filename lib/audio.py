@@ -1,6 +1,7 @@
-__all__ = ["compute_rec_duration", "decode_audio", "distinct_channels"]
+__all__ = ["audio_info", "compute_rec_duration", "decode_audio", "distinct_channels"]
 
 
+import json
 import logging
 import subprocess as sp
 import tempfile
@@ -75,53 +76,120 @@ def compute_rec_duration(audio_file: str) -> float:
             return f.frames / f.samplerate  # In seconds.
 
 
-def decode_audio(audio_file: str, *, sample_rate: int) -> np.ndarray:
+_torchcodec_failures = 0  # per process, to log the traceback only once
+
+
+def _torchcodec_audio_decoder():
+    """
+    :return: torchcodec's `AudioDecoder`, or None if torchcodec is not installed or cannot be imported
+    """
+    try:
+        from torchcodec.decoders import AudioDecoder
+    except ImportError:
+        return None
+    except Exception:  # some torchcodec versions load the FFmpeg libraries on import
+        _log_torchcodec_failure(None)
+        return None
+    return AudioDecoder
+
+
+def _log_torchcodec_failure(audio_file: str | None):
+    """
+    Logs that torchcodec failed and the ffmpeg CLI is used, with the traceback the first time in this process.
+    To be called in an `except` block.
+    """
+    global _torchcodec_failures
+    what = f"cannot decode {audio_file}" if audio_file is not None else "cannot be imported"
+    logging.warning(f"torchcodec {what}, using the ffmpeg CLI", exc_info=_torchcodec_failures == 0)
+    _torchcodec_failures += 1
+
+
+def _run_ffmpeg(cmd: list[str]) -> bytes:
+    """
+    :return: stdout of the ffmpeg or ffprobe command
+    :raises RuntimeError: if it fails, with its stderr
+    """
+    proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE)
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{cmd[0]} failed with exit code {proc.returncode}: {stderr}")
+    return proc.stdout
+
+
+def audio_info(audio_file: str) -> tuple[float, int]:
+    """
+    Reads the duration and number of channels of the first audio stream from its header with torchcodec,
+    else with ffprobe, which then needs to be on the `PATH`. Without a duration in the header, the audio
+    is decoded (at a low sample rate) to measure it.
+
+    :return: duration in seconds and number of channels
+    """
+    AudioDecoder = _torchcodec_audio_decoder()
+    if AudioDecoder is not None:
+        try:
+            metadata = AudioDecoder(audio_file).metadata
+        except Exception:
+            _log_torchcodec_failure(audio_file)
+        else:
+            if metadata.duration_seconds_from_header is not None:
+                return float(metadata.duration_seconds_from_header), int(metadata.num_channels)
+    info = json.loads(
+        _run_ffmpeg(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0"]
+            + ["-show_entries", "stream=channels,duration:format=duration", "-of", "json", audio_file]
+        )
+    )
+    if not info.get("streams"):
+        raise ValueError(f"no audio stream in {audio_file}")
+    num_channels = int(info["streams"][0]["channels"])
+    for duration in (info["streams"][0].get("duration"), info.get("format", {}).get("duration")):
+        if duration not in (None, "N/A"):
+            return float(duration), num_channels
+    sample_rate = 1000  # only to count samples, 1 ms precision
+    return len(decode_audio(audio_file, sample_rate=sample_rate)) / sample_rate, num_channels
+
+
+def decode_audio(audio_file: str, *, sample_rate: int, max_seconds: float | None = None) -> np.ndarray:
     """
     Decodes and resamples the first audio stream in-process with torchcodec, else with the ffmpeg CLI,
     which then needs ffmpeg and ffprobe on the `PATH`. Both use ffmpeg's decoders and resampler.
 
     :param sample_rate: the audio is resampled to this rate
+    :param max_seconds: only the first `max_seconds` of the audio are decoded, None for all of it
     :return: (T, C) float32 waveform
     """
+    AudioDecoder = _torchcodec_audio_decoder()
+    if AudioDecoder is None:
+        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate, max_seconds=max_seconds)
     try:
-        from torchcodec.decoders import AudioDecoder
-    except ImportError:
-        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate)
-    try:
-        wav = AudioDecoder(audio_file, sample_rate=sample_rate).get_all_samples().data.numpy()  # (C, T)
+        decoder = AudioDecoder(audio_file, sample_rate=sample_rate)
+        if max_seconds is None:
+            samples = decoder.get_all_samples()
+        else:
+            samples = decoder.get_samples_played_in_range(stop_seconds=max_seconds)
+        wav = samples.data.numpy()  # (C, T)
     except Exception:
-        logging.warning(f"torchcodec cannot decode {audio_file}, using the ffmpeg CLI", exc_info=True)
-        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate)
+        _log_torchcodec_failure(audio_file)
+        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate, max_seconds=max_seconds)
     return np.ascontiguousarray(wav.T)  # (C, T) -> (T, C)
 
 
-def _decode_audio_ffmpeg(audio_file: str, *, sample_rate: int) -> np.ndarray:
+def _decode_audio_ffmpeg(audio_file: str, *, sample_rate: int, max_seconds: float | None) -> np.ndarray:
     """
-    :return: (T, C) float32 waveform of the first audio stream at `sample_rate`
+    :return: (T, C) float32 waveform of the first audio stream at `sample_rate`, of at most `max_seconds`
     """
     num_channels = int(
-        sp.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "a:0",
-                "-show_entries",
-                "stream=channels",
-                "-of",
-                "csv=p=0",
-                audio_file,
-            ],
-            text=True,
+        _run_ffmpeg(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0"]
+            + ["-show_entries", "stream=channels", "-of", "csv=p=0", audio_file]
         ).split()[0]
     )
-    raw = sp.run(
+    limit = ["-t", str(max_seconds)] if max_seconds is not None else []
+    raw = _run_ffmpeg(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", audio_file, "-map", "0:a:0"]
-        + ["-f", "f32le", "-acodec", "pcm_f32le", "-ar", str(sample_rate), "-"],
-        check=True,
-        stdout=sp.PIPE,
-    ).stdout
+        + limit
+        + ["-f", "f32le", "-acodec", "pcm_f32le", "-ar", str(sample_rate), "-"]
+    )
     return np.frombuffer(bytearray(raw), dtype=np.float32).reshape(-1, num_channels)
 
 
@@ -129,11 +197,15 @@ def distinct_channels(
     wav: np.ndarray, *, sample_rate: int, max_seconds: float, max_correlation: float, min_rms_ratio: float
 ) -> int:
     """
+    Decides whether the channels carry different signals, all or nothing: with more than two channels, a
+    single pair of copies makes them count as one, even if the other channels differ.
+
     :param wav: (T, C) waveform
     :param max_seconds: audio seconds used to decide whether the channels differ
-    :return: the number of channels carrying different signals: 1 for mono audio and audio whose
-        channels are copies of each other (correlation above `max_correlation` or one channel
-        quieter than `min_rms_ratio` times the other), else the number of channels
+    :param max_correlation: two channels with a higher correlation are copies
+    :param min_rms_ratio: two channels of which one is quieter than this times the other, e.g. silent, count
+        as copies: the louder one holds the signal
+    :return: 1 for mono audio and audio of which any two channels are copies, else the number of channels
     """
     num_channels = wav.shape[1]
     if num_channels == 1:
