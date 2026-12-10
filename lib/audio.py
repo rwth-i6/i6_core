@@ -1,6 +1,7 @@
 __all__ = ["audio_info", "compute_rec_duration", "decode_audio", "distinct_channels"]
 
 
+import functools
 import json
 import logging
 import subprocess as sp
@@ -79,8 +80,11 @@ def compute_rec_duration(audio_file: str) -> float:
 _torchcodec_failures = 0  # per process, to log the traceback only once
 
 
+@functools.cache
 def _torchcodec_audio_decoder():
     """
+    Cached, so that the import is tried, and a failure logged, only once per process.
+
     :return: torchcodec's `AudioDecoder`, or None if torchcodec is not installed or cannot be imported
     """
     try:
