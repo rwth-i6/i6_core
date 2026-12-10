@@ -121,6 +121,7 @@ class AudioFilesToCorpusJob(Job):
 
     def run(self):
         from concurrent.futures import ProcessPoolExecutor
+        import multiprocessing
 
         recordings = self._recordings()
         channel_kwargs = {
@@ -129,7 +130,11 @@ class AudioFilesToCorpusJob(Job):
             "max_correlation": self.channel_max_correlation,
             "min_rms_ratio": self.channel_min_rms_ratio,
         }
-        with ProcessPoolExecutor(self.rqmt["cpu"], initializer=_init_probe_worker) as executor:
+        # fork, since workers started fresh (forkserver, the default since python 3.14) run in the job's work dir,
+        # where sisyphus cannot find the recipes to import i6_core from
+        with ProcessPoolExecutor(
+            self.rqmt["cpu"], mp_context=multiprocessing.get_context("fork"), initializer=_init_probe_worker
+        ) as executor:
             probes = executor.map(
                 _probe_tracks, [(audio_file, channel_kwargs) for _, audio_file in recordings], chunksize=64
             )
