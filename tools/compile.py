@@ -1,4 +1,4 @@
-__all__ = ["MakeJob"]
+__all__ = ["MakeJob", "CMakeJob"]
 
 import logging
 import os
@@ -118,18 +118,25 @@ class CMakeJob(Job):
     def __init__(
         self,
         source_folder: tk.Path,
-        cmake_opts: Optional[List[str]] = None,
+        configure_opts: Optional[List[str]] = None,
+        build_opts: Optional[List[str]] = None,
+        install_opts: Optional[List[str]] = None,
         num_processes: int = 1,
         mem_rqmt: int = 4,
     ):
         """
         :param source_folder: Source folder containing CMakeLists.txt
-        :param cmake_opts: Additional arguments passed to the initial cmake configuration call
+        :param configure_opts: Additional arguments passed to the cmake configure call,
+            e.g. ["-DCMAKE_BUILD_TYPE=Release"]
+        :param build_opts: Additional arguments passed to the "cmake --build" call, e.g. ["--target", "all"]
+        :param install_opts: Additional arguments passed to the "cmake --install" call, e.g. ["--strip"]
         :param num_processes: Number of CPUs used for building
         :param mem_rqmt: Memory requirement in GB
         """
         self.source_folder = source_folder
-        self.cmake_opts = cmake_opts if cmake_opts is not None else []
+        self.configure_opts = configure_opts if configure_opts is not None else []
+        self.build_opts = build_opts if build_opts is not None else []
+        self.install_opts = install_opts if install_opts is not None else []
         self.num_processes = num_processes
 
         self.rqmt = {"cpu": num_processes, "mem": mem_rqmt}
@@ -142,9 +149,6 @@ class CMakeJob(Job):
     def run(self):
         with TemporaryDirectory(prefix=gs.TMP_PREFIX) as build_dir:
             try:
-                shutil.rmtree(build_dir)
-                os.makedirs(build_dir)
-
                 # 1. Configure
                 configure_args = [
                     "cmake",
@@ -152,10 +156,12 @@ class CMakeJob(Job):
                     self.source_folder.get(),
                     "-B",
                     build_dir,
+                    # Set at configure time as well, since projects may embed it, e.g. in the install RPATH
+                    f"-DCMAKE_INSTALL_PREFIX={self.out_install_dir.get_path()}",
                 ]
                 if shutil.which("ninja"):  # Use Ninja build system for speedup if available
                     configure_args.extend(["-G", "Ninja"])
-                configure_args.extend(self.cmake_opts)
+                configure_args.extend(self.configure_opts)
 
                 logging.info(f"Configuring: {' '.join(configure_args)}")
                 sp.run(configure_args, check=True)
@@ -168,6 +174,7 @@ class CMakeJob(Job):
                     "--parallel",
                     str(self.num_processes),
                 ]
+                build_args.extend(self.build_opts)
                 logging.info(f"Building: {' '.join(build_args)}")
                 sp.run(build_args, check=True)
 
@@ -179,6 +186,7 @@ class CMakeJob(Job):
                     "--prefix",
                     self.out_install_dir.get_path(),
                 ]
+                install_args.extend(self.install_opts)
                 logging.info(f"Installing: {' '.join(install_args)}")
                 sp.run(install_args, check=True)
 
