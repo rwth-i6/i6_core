@@ -1,6 +1,11 @@
-import numpy as np
+import os
+import tempfile
 
-from i6_core.lib.audio import distinct_channels
+import numpy as np
+import pytest
+import soundfile as sf
+
+from i6_core.lib.audio import decode_audio, decode_audio_windows, distinct_channels
 
 SAMPLE_RATE = 16000
 CHANNEL_KWARGS = {"max_correlation": 0.99, "min_rms_ratio": 0.01}
@@ -46,3 +51,31 @@ def test_distinct_channels_one_pair_of_copies():
     wav = _noise(3)
     wav[:, 2] = wav[:, 0]
     assert distinct_channels(wav, **CHANNEL_KWARGS) == [0, 1]
+
+
+def test_decode_audio_windows():
+    wav = _noise(2)
+    wav[: SAMPLE_RATE // 2, 1] = 0.0  # second channel silent in the first half second only
+    with tempfile.TemporaryDirectory() as tmpdir:
+        audio_file = os.path.join(tmpdir, "audio.wav")
+        sf.write(audio_file, wav, SAMPLE_RATE, subtype="FLOAT")
+        try:
+            decode_audio(audio_file, sample_rate=SAMPLE_RATE, max_seconds=0.1)
+        except Exception:
+            pytest.skip("neither torchcodec nor the ffmpeg CLI can decode audio")
+
+        first = decode_audio(audio_file, sample_rate=SAMPLE_RATE, max_seconds=0.5)
+        assert first.shape == (SAMPLE_RATE // 2, 2)
+        assert distinct_channels(first, **CHANNEL_KWARGS) == [0]
+
+        windows = decode_audio_windows(
+            audio_file, sample_rate=SAMPLE_RATE, duration=2.0, num_windows=3, window_seconds=0.25
+        )
+        assert windows.shape == (3 * SAMPLE_RATE // 4, 2)
+        np.testing.assert_allclose(windows[-SAMPLE_RATE // 4 :], wav[-SAMPLE_RATE // 4 :], atol=1e-6)
+        assert distinct_channels(windows, **CHANNEL_KWARGS) == [0, 1]
+
+        whole = decode_audio_windows(
+            audio_file, sample_rate=SAMPLE_RATE, duration=2.0, num_windows=2, window_seconds=1.0
+        )
+        np.testing.assert_allclose(whole, wav, atol=1e-6)

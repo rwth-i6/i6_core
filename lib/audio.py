@@ -1,4 +1,4 @@
-__all__ = ["audio_info", "compute_rec_duration", "decode_audio", "distinct_channels"]
+__all__ = ["audio_info", "compute_rec_duration", "decode_audio", "decode_audio_windows", "distinct_channels"]
 
 
 import functools
@@ -153,34 +153,42 @@ def audio_info(audio_file: str) -> tuple[float, int]:
     return len(decode_audio(audio_file, sample_rate=sample_rate)) / sample_rate, num_channels
 
 
-def decode_audio(audio_file: str, *, sample_rate: int, max_seconds: float | None = None) -> np.ndarray:
+def decode_audio(
+    audio_file: str, *, sample_rate: int, start_seconds: float = 0.0, max_seconds: float | None = None
+) -> np.ndarray:
     """
     Decodes and resamples the first audio stream in-process with torchcodec, else with the ffmpeg CLI,
     which then needs ffmpeg and ffprobe on the `PATH`. Both use ffmpeg's decoders and resampler.
 
     :param sample_rate: the audio is resampled to this rate
-    :param max_seconds: only the first `max_seconds` of the audio are decoded, None for all of it
+    :param start_seconds: decoding starts at this time
+    :param max_seconds: only `max_seconds` of the audio from `start_seconds` on are decoded, None for all of it
     :return: (T, C) float32 waveform
     """
+    kwargs = {"sample_rate": sample_rate, "start_seconds": start_seconds, "max_seconds": max_seconds}
     AudioDecoder = _torchcodec_audio_decoder()
     if AudioDecoder is None:
-        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate, max_seconds=max_seconds)
+        return _decode_audio_ffmpeg(audio_file, **kwargs)
     try:
         decoder = AudioDecoder(audio_file, sample_rate=sample_rate)
-        if max_seconds is None:
+        if start_seconds == 0.0 and max_seconds is None:
             samples = decoder.get_all_samples()
         else:
-            samples = decoder.get_samples_played_in_range(stop_seconds=max_seconds)
+            stop_seconds = start_seconds + max_seconds if max_seconds is not None else None
+            samples = decoder.get_samples_played_in_range(start_seconds=start_seconds, stop_seconds=stop_seconds)
         wav = samples.data.numpy()  # (C, T)
     except Exception:
         _log_torchcodec_failure(audio_file)
-        return _decode_audio_ffmpeg(audio_file, sample_rate=sample_rate, max_seconds=max_seconds)
+        return _decode_audio_ffmpeg(audio_file, **kwargs)
     return np.ascontiguousarray(wav.T)  # (C, T) -> (T, C)
 
 
-def _decode_audio_ffmpeg(audio_file: str, *, sample_rate: int, max_seconds: float | None) -> np.ndarray:
+def _decode_audio_ffmpeg(
+    audio_file: str, *, sample_rate: int, start_seconds: float, max_seconds: float | None
+) -> np.ndarray:
     """
     :return: (T, C) float32 waveform of the first audio stream at `sample_rate`, of at most `max_seconds`
+        from `start_seconds` on
     """
     num_channels = int(
         _run_ffmpeg(
@@ -188,13 +196,37 @@ def _decode_audio_ffmpeg(audio_file: str, *, sample_rate: int, max_seconds: floa
             + ["-show_entries", "stream=channels", "-of", "csv=p=0", audio_file]
         ).split()[0]
     )
+    seek = ["-ss", str(start_seconds)] if start_seconds > 0.0 else []
     limit = ["-t", str(max_seconds)] if max_seconds is not None else []
     raw = _run_ffmpeg(
-        ["ffmpeg", "-nostdin", "-v", "error", "-i", audio_file, "-map", "0:a:0"]
+        ["ffmpeg", "-nostdin", "-v", "error"]
+        + seek
+        + ["-i", audio_file, "-map", "0:a:0"]
         + limit
         + ["-f", "f32le", "-acodec", "pcm_f32le", "-ar", str(sample_rate), "-"]
     )
     return np.frombuffer(bytearray(raw), dtype=np.float32).reshape(-1, num_channels)
+
+
+def decode_audio_windows(
+    audio_file: str, *, sample_rate: int, duration: float, num_windows: int, window_seconds: float
+) -> np.ndarray:
+    """
+    Decodes `num_windows` windows spread evenly from the start to the end of the audio, e.g. at the start,
+    middle and end for 3, or all of it if it is not longer than the windows together.
+
+    :param duration: duration of the audio in seconds, e.g. from `audio_info`
+    :return: (T, C) float32 waveform of the windows, concatenated
+    """
+    if duration <= num_windows * window_seconds:
+        return decode_audio(audio_file, sample_rate=sample_rate)
+    starts = np.linspace(0.0, duration - window_seconds, num_windows)
+    return np.concatenate(
+        [
+            decode_audio(audio_file, sample_rate=sample_rate, start_seconds=float(start), max_seconds=window_seconds)
+            for start in starts
+        ]
+    )  # (T, C)
 
 
 def distinct_channels(wav: np.ndarray, *, max_correlation: float, min_rms_ratio: float) -> list[int]:

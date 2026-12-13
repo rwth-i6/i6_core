@@ -42,14 +42,14 @@ def _probe_tracks(args: tuple[str, dict, dict]) -> tuple[float, int, list[int]] 
     """
     :return: duration, number of channels and the tracks of the file, or the error if it cannot be decoded
     """
-    from i6_core.lib.audio import audio_info, decode_audio, distinct_channels
+    from i6_core.lib.audio import audio_info, decode_audio_windows, distinct_channels
 
-    audio_file, decode_kwargs, channel_kwargs = args
+    audio_file, window_kwargs, channel_kwargs = args
     try:
         duration, num_channels = audio_info(audio_file)
         if duration <= 0.0 or num_channels == 1:
             return duration, num_channels, [0]
-        wav = decode_audio(audio_file, **decode_kwargs)  # (T, C)
+        wav = decode_audio_windows(audio_file, duration=duration, **window_kwargs)  # (T, C)
     except Exception as e:
         return f"{type(e).__name__}: {e}"
     return duration, num_channels, distinct_channels(wav, **channel_kwargs)
@@ -63,8 +63,9 @@ class AudioFilesToCorpusJob(Job):
     channels that are silent next to the loudest are dropped, so mono audio and stereo audio with copied
     channels get one segment.
 
-    The duration is read from the file header (see `audio_info`) and only the first
-    `channel_check_seconds` are decoded, so long files need little memory.
+    The duration is read from the file header (see `audio_info`). To decide which channels are distinct,
+    only `channel_check_windows` windows of together `channel_check_seconds`, spread from the start to the
+    end of the file, are decoded, so long files need little memory.
 
     `corpus.xml.gz` holds the recordings sorted by name, `summary.json` the recordings, hours, tracks
     and the files that could not be decoded or are empty, which are left out. The job fails, after writing
@@ -79,6 +80,7 @@ class AudioFilesToCorpusJob(Job):
         audio_files: tk.Path | list[tk.Path],
         corpus_name: str,
         channel_check_seconds: float = 60.0,
+        channel_check_windows: int = 3,
         channel_max_correlation: float = 0.99,
         channel_min_rms_ratio: float = 0.01,
     ):
@@ -86,12 +88,14 @@ class AudioFilesToCorpusJob(Job):
         :param audio_files: the audio files, or a text file (optionally gzipped) with one audio file path per line
         :param corpus_name: name of the corpus
         :param channel_check_seconds: audio seconds used to decide which channels are distinct
+        :param channel_check_windows: number of windows the `channel_check_seconds` are split into
         :param channel_max_correlation: channels with a higher absolute correlation are copies
         :param channel_min_rms_ratio: channels quieter than this times the loudest channel are dropped
         """
         self.audio_files = audio_files
         self.corpus_name = corpus_name
         self.channel_check_seconds = channel_check_seconds
+        self.channel_check_windows = channel_check_windows
         self.channel_max_correlation = channel_max_correlation
         self.channel_min_rms_ratio = channel_min_rms_ratio
 
@@ -122,7 +126,11 @@ class AudioFilesToCorpusJob(Job):
         import multiprocessing
 
         recordings = self._recordings()
-        decode_kwargs = {"sample_rate": self.sample_rate, "max_seconds": self.channel_check_seconds}
+        window_kwargs = {
+            "sample_rate": self.sample_rate,
+            "num_windows": self.channel_check_windows,
+            "window_seconds": self.channel_check_seconds / self.channel_check_windows,
+        }
         channel_kwargs = {"max_correlation": self.channel_max_correlation, "min_rms_ratio": self.channel_min_rms_ratio}
         # fork, since workers started fresh (forkserver, the default since python 3.14) run in the job's work dir,
         # where sisyphus cannot find the recipes to import i6_core from
@@ -131,7 +139,7 @@ class AudioFilesToCorpusJob(Job):
         ) as executor:
             probes = executor.map(
                 _probe_tracks,
-                [(audio_file, decode_kwargs, channel_kwargs) for _, audio_file in recordings],
+                [(audio_file, window_kwargs, channel_kwargs) for _, audio_file in recordings],
                 chunksize=64,
             )
 
