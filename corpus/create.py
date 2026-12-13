@@ -38,32 +38,30 @@ def _init_probe_worker():
     torch.set_num_threads(1)
 
 
-def _probe_tracks(args: tuple[str, dict]) -> tuple[float, int, list[int | None]] | str:
+def _probe_tracks(args: tuple[str, dict, dict]) -> tuple[float, int, list[int]] | str:
     """
     :return: duration, number of channels and the tracks of the file, or the error if it cannot be decoded
     """
     from i6_core.lib.audio import audio_info, decode_audio, distinct_channels
 
-    audio_file, channel_kwargs = args
+    audio_file, decode_kwargs, channel_kwargs = args
     try:
         duration, num_channels = audio_info(audio_file)
         if duration <= 0.0 or num_channels == 1:
-            return duration, num_channels, [None]
-        wav = decode_audio(
-            audio_file, sample_rate=channel_kwargs["sample_rate"], max_seconds=channel_kwargs["max_seconds"]
-        )  # (T, C)
+            return duration, num_channels, [0]
+        wav = decode_audio(audio_file, **decode_kwargs)  # (T, C)
     except Exception as e:
         return f"{type(e).__name__}: {e}"
-    tracks = list(range(num_channels)) if distinct_channels(wav, **channel_kwargs) > 1 else [None]
-    return duration, num_channels, tracks
+    return duration, num_channels, distinct_channels(wav, **channel_kwargs)
 
 
 class AudioFilesToCorpusJob(Job):
     """
     Bliss corpus of one recording per audio file, named by the file name without extension, with one
-    segment `1`, `2`, ... per channel covering the whole file and its `track`, or one segment without
-    `track` (the downmix) for mono audio and channels that are copies (see `distinct_channels`), which
-    includes a silent channel next to a non-silent one; the downmix then has half the level.
+    segment `1`, `2`, ... covering the whole file per channel that carries a distinct signal, with the
+    channel as its `track` (see `distinct_channels`). Of channels that are copies, the loudest is kept, and
+    channels that are silent next to the loudest are dropped, so mono audio and stereo audio with copied
+    channels get one segment.
 
     The duration is read from the file header (see `audio_info`) and only the first
     `channel_check_seconds` are decoded, so long files need little memory.
@@ -87,9 +85,9 @@ class AudioFilesToCorpusJob(Job):
         """
         :param audio_files: the audio files, or a text file (optionally gzipped) with one audio file path per line
         :param corpus_name: name of the corpus
-        :param channel_check_seconds: audio seconds used to decide whether the channels differ
-        :param channel_max_correlation: channels with a higher correlation are copies
-        :param channel_min_rms_ratio: channels with a lower rms ratio are copies
+        :param channel_check_seconds: audio seconds used to decide which channels are distinct
+        :param channel_max_correlation: channels with a higher absolute correlation are copies
+        :param channel_min_rms_ratio: channels quieter than this times the loudest channel are dropped
         """
         self.audio_files = audio_files
         self.corpus_name = corpus_name
@@ -124,19 +122,17 @@ class AudioFilesToCorpusJob(Job):
         import multiprocessing
 
         recordings = self._recordings()
-        channel_kwargs = {
-            "sample_rate": self.sample_rate,
-            "max_seconds": self.channel_check_seconds,
-            "max_correlation": self.channel_max_correlation,
-            "min_rms_ratio": self.channel_min_rms_ratio,
-        }
+        decode_kwargs = {"sample_rate": self.sample_rate, "max_seconds": self.channel_check_seconds}
+        channel_kwargs = {"max_correlation": self.channel_max_correlation, "min_rms_ratio": self.channel_min_rms_ratio}
         # fork, since workers started fresh (forkserver, the default since python 3.14) run in the job's work dir,
         # where sisyphus cannot find the recipes to import i6_core from
         with ProcessPoolExecutor(
             self.rqmt["cpu"], mp_context=multiprocessing.get_context("fork"), initializer=_init_probe_worker
         ) as executor:
             probes = executor.map(
-                _probe_tracks, [(audio_file, channel_kwargs) for _, audio_file in recordings], chunksize=64
+                _probe_tracks,
+                [(audio_file, decode_kwargs, channel_kwargs) for _, audio_file in recordings],
+                chunksize=64,
             )
 
             c = libcorpus.Corpus()
@@ -160,7 +156,7 @@ class AudioFilesToCorpusJob(Job):
                 c.add_recording(recording)
                 summary["recordings"] += 1
                 summary["hours"] += duration / 3600
-                key = f"{num_channels}ch_{'split' if tracks != [None] else 'downmix'}"
+                key = f"{num_channels}ch_{len(tracks)}tracks"
                 summary["tracks"][key] = summary["tracks"].get(key, 0) + 1
 
         c.dump(self.out_corpus.get_path())

@@ -37,6 +37,7 @@ def _write_files(tmpdir: str) -> dict[str, str]:
         "mono": noise[:, :1],
         "copies": np.repeat(noise[:, :1], 2, axis=1),
         "stereo": noise,
+        "silent_left": np.stack([np.zeros_like(noise[:, 0]), noise[:, 0]], axis=1),
         "empty": noise[:0],
     }
     files = {}
@@ -71,15 +72,20 @@ def test_audio_files_to_corpus(as_list: bool):
         c = libcorpus.Corpus()
         c.load(job.out_corpus.get_path())
         tracks = {r.name: [(s.name, s.track) for s in r.segments] for r in c.all_recordings()}
-        assert tracks == {"copies": [("1", None)], "mono": [("1", None)], "stereo": [("1", 0), ("2", 1)]}
+        assert tracks == {
+            "copies": [("1", 0)],
+            "mono": [("1", 0)],
+            "silent_left": [("1", 1)],
+            "stereo": [("1", 0), ("2", 1)],
+        }
         for r in c.all_recordings():
             assert r.audio == files[r.name]
             assert all(s.start == 0.0 and s.end == pytest.approx(2.0, abs=1e-3) for s in r.segments)
 
         with open(job.out_summary.get_path()) as f:
             summary = json.load(f)
-        assert summary["recordings"] == 3
-        assert summary["tracks"] == {"1ch_downmix": 1, "2ch_downmix": 1, "2ch_split": 1}
+        assert summary["recordings"] == 4
+        assert summary["tracks"] == {"1ch_1tracks": 1, "2ch_1tracks": 2, "2ch_2tracks": 1}
         assert [e["name"] for e in summary["empty"]] == ["empty"]
         assert [e["name"] for e in summary["unreadable"]] == ["broken"]
 

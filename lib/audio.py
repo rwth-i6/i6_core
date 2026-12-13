@@ -197,30 +197,25 @@ def _decode_audio_ffmpeg(audio_file: str, *, sample_rate: int, max_seconds: floa
     return np.frombuffer(bytearray(raw), dtype=np.float32).reshape(-1, num_channels)
 
 
-def distinct_channels(
-    wav: np.ndarray, *, sample_rate: int, max_seconds: float, max_correlation: float, min_rms_ratio: float
-) -> int:
+def distinct_channels(wav: np.ndarray, *, max_correlation: float, min_rms_ratio: float) -> list[int]:
     """
-    Decides whether the channels carry different signals, all or nothing: with more than two channels, a
-    single pair of copies makes them count as one, even if the other channels differ.
+    Picks the channels that carry distinct signals. Of channels that are copies, also scaled or phase-inverted
+    ones, the loudest is kept. Channels quieter than `min_rms_ratio` times the loudest, e.g. silent ones,
+    are dropped.
 
     :param wav: (T, C) waveform
-    :param max_seconds: audio seconds used to decide whether the channels differ
-    :param max_correlation: two channels with a higher correlation are copies
-    :param min_rms_ratio: two channels of which one is quieter than this times the other, e.g. silent, count
-        as copies: the louder one holds the signal
-    :return: 1 for mono audio and audio of which any two channels are copies, else the number of channels
+    :param max_correlation: two channels with a higher absolute correlation are copies
+    :param min_rms_ratio: channels quieter than this times the loudest channel are dropped
+    :return: the channels to keep, sorted, at least one
     """
-    num_channels = wav.shape[1]
-    if num_channels == 1:
-        return 1
-    wav = wav[: int(max_seconds * sample_rate)].astype(np.float64)
+    wav = wav.astype(np.float64)
     wav = wav - wav.mean(0)  # (T, C)
     rms = np.sqrt((wav**2).mean(0))  # (C,)
-    for i in range(num_channels):
-        for j in range(i + 1, num_channels):
-            rms_ratio = min(rms[i], rms[j]) / max(rms[i], rms[j], 1e-12)
-            correlation = (wav[:, i] * wav[:, j]).mean() / max(rms[i] * rms[j], 1e-12)
-            if correlation > max_correlation or rms_ratio < min_rms_ratio:
-                return 1
-    return num_channels
+    kept = []
+    for c in np.argsort(-rms, kind="stable"):
+        if kept and rms[c] <= min_rms_ratio * rms[kept[0]]:
+            break  # all remaining channels are quieter still
+        correlations = [abs((wav[:, c] * wav[:, k]).mean()) / max(rms[c] * rms[k], 1e-12) for k in kept]
+        if all(correlation <= max_correlation for correlation in correlations):
+            kept.append(int(c))
+    return sorted(kept)
