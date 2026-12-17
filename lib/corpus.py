@@ -32,6 +32,18 @@ def escape_or_none(string: Optional[str]):
     return saxutils.escape(string)
 
 
+def escape_attribute_or_none(string: str | None) -> str | None:
+    """
+    Like `escape_or_none`, but also escapes double quotes, which would end the attribute value
+
+    :param string: string to be written into a double-quoted XML attribute
+    :return: XML-escaped string
+    """
+    if string is None:
+        return None
+    return saxutils.escape(string, {'"': "&quot;"})
+
+
 class NamedEntity:
     def __init__(self):
         super().__init__()
@@ -325,14 +337,14 @@ class Corpus(NamedEntity, CorpusSection):
 
     def _dump_internal(self, out: TextIO, indentation: str = ""):
         if self.parent_corpus is None:
-            out.write('<corpus name="%s">\n' % escape_or_none(self.name))
+            out.write('<corpus name="%s">\n' % escape_attribute_or_none(self.name))
         else:
-            out.write('%s<subcorpus name="%s">\n' % (indentation, escape_or_none(self.name)))
+            out.write('%s<subcorpus name="%s">\n' % (indentation, escape_attribute_or_none(self.name)))
 
         for s in self.speakers.values():
             s.dump(out, indentation + "  ")
         if self.speaker_name is not None:
-            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_or_none(self.speaker_name)))
+            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_attribute_or_none(self.speaker_name)))
 
         for r in self.recordings:
             r.dump(out, indentation + "  ")
@@ -382,13 +394,13 @@ class Recording(NamedEntity, CorpusSection):
     def dump(self, out: TextIO, indentation: str = ""):
         out.write(
             '%s<recording name="%s" audio="%s">\n'
-            % (indentation, escape_or_none(self.name), escape_or_none(self.audio))
+            % (indentation, escape_attribute_or_none(self.name), escape_attribute_or_none(self.audio))
         )
 
         for s in self.speakers.values():
             s.dump(out, indentation + "  ")
         if self.speaker_name is not None:
-            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_or_none(self.speaker_name)))
+            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_attribute_or_none(self.speaker_name)))
 
         for s in self.segments:
             s.dump(out, indentation + "  ")
@@ -463,10 +475,10 @@ class Segment(NamedEntity):
         new_line = "\n" if has_child_element else ""
         out.write(
             '%s<segment name="%s" start="%.4f" end="%.4f"%s>%s'
-            % (indentation, escape_or_none(self.name), self.start, self.end, t, new_line)
+            % (indentation, escape_attribute_or_none(self.name), self.start, self.end, t, new_line)
         )
         if self.speaker_name is not None:
-            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_or_none(self.speaker_name)))
+            out.write('%s  <speaker name="%s"/>\n' % (indentation, escape_attribute_or_none(self.speaker_name)))
         if self.orth is not None:
             out.write("%s  <orth> %s </orth>\n" % (indentation, escape_or_none(self.orth)))
         if self.left_context_orth is not None:
@@ -495,7 +507,8 @@ class Speaker(NamedEntity):
 
     def dump(self, out: TextIO, indentation: str = ""):
         out.write(
-            "%s<speaker-description%s>" % (indentation, (' name="%s"' % self.name) if self.name is not None else "")
+            "%s<speaker-description%s>"
+            % (indentation, (' name="%s"' % escape_attribute_or_none(self.name)) if self.name is not None else "")
         )
         if len(self.attribs) > 0:
             out.write("\n")

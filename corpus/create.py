@@ -55,7 +55,8 @@ class AudioFilesToCorpusJob(Job):
             with uopen(self.audio_files, "rt") as f:
                 audio_files = [line.strip() for line in f if line.strip()]
         else:
-            audio_files = [str(f) for f in self.audio_files]
+            # str(f) can be a node-local copy
+            audio_files = [f.get_path() for f in self.audio_files]
         recordings = [(pathlib.Path(f).stem, f) for f in audio_files]
         duplicates = sorted(name for name, count in Counter(name for name, _ in recordings).items() if count > 1)
         assert not duplicates, f"audio file names are not unique: {duplicates[:10]}"
