@@ -4,6 +4,8 @@ from sisyphus import tk
 from .command import RasrCommand
 from .config import RasrConfig
 
+from typing import List, Tuple
+
 
 class CommonRasrParameters:
     """
@@ -26,6 +28,8 @@ class CommonRasrParameters:
             self.language_model_post_config = None
             self.recognizer_config = None
             self.recognizer_post_config = None
+            self.label_scorers: list[tuple[RasrConfig, RasrConfig]] = []
+
             self.log_config = None
             self.log_post_config = None
             self.compress_log_file = True
@@ -79,7 +83,7 @@ class CommonRasrParameters:
         self.flf_tool_exe = rasr_binary_path.join_right(f"flf-tool.{rasr_arch}")
         self.kws_tool_exe = None  # does not exist
         self.lattice_processor_exe = rasr_binary_path.join_right(f"lattice-processor.{rasr_arch}")
-        self.lm_util_exe = None  # does not exist
+        self.lm_util_exe = rasr_binary_path.join_right(f"lm-util.{rasr_arch}")
         self.nn_trainer_exe = rasr_binary_path.join_right(f"nn-trainer.{rasr_arch}")
         self.speech_recognizer_exe = rasr_binary_path.join_right(f"speech-recognizer.{rasr_arch}")
 

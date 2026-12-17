@@ -6,7 +6,7 @@ import os
 import shutil
 import stat
 import subprocess as sp
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, TypeVar, Union
 import xml.dom.minidom
 import xml.etree.ElementTree as ET
 
@@ -15,6 +15,8 @@ from sisyphus.delayed_ops import DelayedBase, DelayedFormat
 
 
 Path = setup_path(__package__)
+
+T = TypeVar("T")
 
 
 class MultiPath:
@@ -186,6 +188,25 @@ def chunks(l: List, n: int) -> List[List]:
         start = end
 
 
+def balanced_chunks(l: Sequence[T], n: int, size: Callable[[T], float]) -> List[List[T]]:
+    """
+    Deterministic split into n chunks of about equal total size, largest item first into
+    the chunk with the smallest total so far. Items keep their order within a chunk.
+
+    :param l: list which should be split into chunks
+    :param n: number of chunks
+    :param size: size of an item, e.g. its audio duration
+    :return: n chunks
+    """
+    totals = [0.0] * n
+    assignment = [0] * len(l)
+    for i in sorted(range(len(l)), key=lambda i: (-size(l[i]), i)):
+        c = min(range(n), key=lambda c: (totals[c], c))
+        assignment[i] = c
+        totals[c] += size(l[i])
+    return [[item for item, a in zip(l, assignment) if a == c] for c in range(n)]
+
+
 def relink(src: str, dst: str):
     if os.path.exists(dst) or os.path.islink(dst):
         os.remove(dst)
@@ -226,7 +247,7 @@ def write_xml(filename: Union[Path, str], element_tree: Union[ET.ElementTree, ET
     elif isinstance(element_tree, ET.Element):
         root = element_tree
     else:
-        assert False, "please provide an ElementTree or Element"
+        raise TypeError("please provide an ElementTree or Element")
 
     if prettify:
         remove_unwanted_whitespace(root)
@@ -297,13 +318,29 @@ def instanciate_delayed(o: Any) -> Any:
     return o
 
 
+def instanciate_delayed_copy(o: Any) -> Any:
+    """
+    Recursively traverses a structure and calls .get() on all
+    existing Delayed Operations, especially Variables in the structure.
+
+    In contrast to :func:`instanciate_delayed` this function does not operate inplace.
+    Requires the `tree` package.
+
+    :param o: nested structure that may contain DelayedBase objects
+    :return: o with all DelayedBase objects replaced by their .get() value
+    """
+    import tree
+
+    return tree.map_structure(lambda o: o.get() if isinstance(o, DelayedBase) else o, o)
+
+
 already_printed_gs_warnings = set()
 
 
 def get_executable_path(
-    path: Optional[tk.Path],
+    path: Optional[Union[tk.Path, str, DelayedFormat]],
     gs_member_name: Optional[str],
-    default_exec_path: Optional[tk.Path] = None,
+    default_exec_path: Optional[Union[tk.Path, Callable[[], tk.Path]]] = None,
 ) -> tk.Path:
     """
     Helper function that allows to select a specific version of software while
@@ -313,18 +350,20 @@ def get_executable_path(
 
     :param path: Directly specify the path to be used
     :param gs_member_name: get path from sisyphus.global_settings.<gs_member_name>
-    :param default_exec_path: general fallback if no specific version is given
+    :param default_exec_path: general fallback if no specific version is given,
+        or a function creating it, called only when the fallback is used
     """
     global already_printed_gs_warnings
     if path is not None:
         if isinstance(path, tk.Path):
             return path
         elif isinstance(path, str):
-            logging.warning(f"use of str is deprecated, please provide a Path object for {path}")
+            logging.warning(f"get_executable_path: use of str is deprecated, please provide a Path object for {path}")
             return tk.Path(path)
         elif isinstance(path, DelayedFormat):
             logging.warning(
-                f"use of a DelayedFormat is deprecated, please use Path.join_right to provide a Path object for {path}"
+                "get_executable_path: "
+                "use of a DelayedFormat is deprecated, please use Path.join_right to provide a Path object"
             )
             if (
                 len(path.args) == 2
@@ -334,17 +373,26 @@ def get_executable_path(
             ):
                 return path.args[0].join_right(path.args[1])
             else:
-                return tk.Path(path.get())
-        assert False, f"unsupported type of {type(path)} for input {path}"
+                raise ValueError(
+                    "get_executable_path: DelayedFormat provided seems to be more complex than expected. "
+                    "Will not attempt to resolve it with path.get(), which might lead to side effects. "
+                    "Consider concatenating `tk.Path.join_right(...).join_right(...)` in succession "
+                    "or using a less complex path."
+                )
+        raise TypeError(f"get_executable_path: unsupported type of {type(path)}")
     if getattr(gs, gs_member_name, None) is not None:
         if gs_member_name not in already_printed_gs_warnings:
-            logging.warning(f"use of gs is deprecated, please provide a Path object for gs.{gs_member_name}")
+            logging.warning(
+                f"get_executable_path: use of gs is deprecated, please provide a Path object for gs.{gs_member_name}"
+            )
             already_printed_gs_warnings.add(gs_member_name)
 
         return tk.Path(getattr(gs, gs_member_name))
     if default_exec_path is not None:
+        if callable(default_exec_path) and not isinstance(default_exec_path, DelayedBase):
+            return default_exec_path()
         return default_exec_path
-    assert False, f"could not find executable for {gs_member_name}"
+    raise ValueError(f"get_executable_path: could not find executable for {gs_member_name}")
 
 
 def get_returnn_root(returnn_root: tk.Path) -> tk.Path:
@@ -354,21 +402,23 @@ def get_returnn_root(returnn_root: tk.Path) -> tk.Path:
 
 def get_returnn_python_exe(returnn_python_exe: tk.Path) -> tk.Path:
     """gets the path to a python binary or script that is used to run RETURNN"""
-    system_python = tk.Path(shutil.which(gs.SIS_COMMAND[0]))
-    return get_executable_path(returnn_python_exe, "RETURNN_PYTHON_EXE", system_python)
+    return get_executable_path(
+        returnn_python_exe, "RETURNN_PYTHON_EXE", lambda: tk.Path(shutil.which(gs.SIS_COMMAND[0]))
+    )
 
 
 def get_g2p_path(g2p_path: tk.Path) -> tk.Path:
     """gets the path to the sequitur g2p script"""
-    system_python_path = os.path.dirname(shutil.which(gs.SIS_COMMAND[0]))
-    system_g2p = tk.Path(system_python_path).join_right("g2p.py")
-    return get_executable_path(g2p_path, "G2P_PATH", system_g2p)
+    return get_executable_path(
+        g2p_path,
+        "G2P_PATH",
+        lambda: tk.Path(os.path.dirname(shutil.which(gs.SIS_COMMAND[0]))).join_right("g2p.py"),
+    )
 
 
 def get_g2p_python(g2p_python: tk.Path) -> tk.Path:
     """gets the path to a python binary or script that is used to run g2p"""
-    system_python = tk.Path(shutil.which(gs.SIS_COMMAND[0]))
-    return get_executable_path(g2p_python, "G2P_PYTHON", system_python)
+    return get_executable_path(g2p_python, "G2P_PYTHON", lambda: tk.Path(shutil.which(gs.SIS_COMMAND[0])))
 
 
 def get_subword_nmt_repo(subword_nmt_repo: tk.Path) -> tk.Path:
@@ -384,3 +434,15 @@ def update_nested_dict(dict1: Dict[str, Any], dict2: Dict[str, Any]):
         else:
             dict1[k] = v
     return dict1
+
+
+def add_extra_rqmt(rqmt: Dict[str, Any], extra: Optional[Dict[str, Any]]):
+    """
+    Adds additional requirements to existing ones
+    """
+    if extra is None:
+        return
+    for k in extra:
+        if k not in rqmt:
+            rqmt[k] = 0
+        rqmt[k] += extra[k]

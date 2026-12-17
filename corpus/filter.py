@@ -8,7 +8,7 @@ __all__ = [
     "FilterCorpusBySegmentDurationJob",
 ]
 
-from collections import defaultdict
+from collections import defaultdict, Counter
 import gzip
 import logging
 import numpy as np
@@ -46,9 +46,14 @@ class FilterSegmentsByListJob(Job):
     def __init__(self, segment_files: Dict[int, Path], filter_list: Union[List[str], Path], invert_match: bool = False):
         """
         Filters segment list file using a given list of segments, which is either used as black or as white list
+
         :param segment_files: original segment list files to be filtered
         :param filter_list: list used for filtering or a path to a text file with the entries of that list one per line
-        :param invert_match: black list (if False) or white list (if True) usage
+        :param invert_match: If `True`, :paramref:`segment_files` will declare the segments
+            that are allowed in the final corpus.
+            If `False`, :paramref:`segment_files` will declare the segments that are removed from the final corpus.
+
+            Default value: `False`.
         """
         assert isinstance(filter_list, tk.Path) or isinstance(filter_list, list)
         self.segment_files = segment_files
@@ -66,9 +71,9 @@ class FilterSegmentsByListJob(Job):
 
     def run(self):
         if isinstance(self.filter_list, tk.Path):
-            filter_list = [line.rstrip() for line in open(self.filter_list.get_path(), "r")]
+            filter_list = {line.rstrip() for line in open(self.filter_list.get_path(), "r")}
         elif isinstance(self.filter_list, list):
-            filter_list = self.filter_list
+            filter_list = set(self.filter_list)
         else:
             assert False
 
@@ -308,6 +313,16 @@ class FilterSegmentsByAlignmentConfidenceJob(Job):
         if self.plot:
             self._plot(recording_dict)
 
+    @classmethod
+    def hash(self, kwargs):
+        # only keep concurrent value from crp and ignore the rest
+        kwargs_copy = dict(**kwargs)
+        if kwargs["crp"] is not None:
+            concurrent = kwargs_copy["crp"].concurrent
+            del kwargs_copy["crp"]
+            kwargs_copy["concurrent"] = concurrent
+        return super().hash(kwargs_copy)
+
 
 class FilterRecordingsByAlignmentConfidenceJob(FilterSegmentsByAlignmentConfidenceJob):
     """
@@ -379,9 +394,10 @@ class FilterRecordingsByAlignmentConfidenceJob(FilterSegmentsByAlignmentConfiden
 
         filtered_segments = []
         # Write outputs that are local to this job here to avoid passing more variables around.
-        with uopen(self.out_kept_recordings.get_path(), "wt") as f_kept, uopen(
-            self.out_discarded_recordings.get_path(), "wt"
-        ) as f_discarded:
+        with (
+            uopen(self.out_kept_recordings.get_path(), "wt") as f_kept,
+            uopen(self.out_discarded_recordings.get_path(), "wt") as f_discarded,
+        ):
             for full_rec_name, avg_alignment_score in recording_to_average_conf.items():
                 if avg_alignment_score <= avg_score_threshold:
                     # Keep the whole recording.
@@ -418,8 +434,12 @@ class FilterCorpusBySegmentsJob(Job):
         """
         :param bliss_corpus:
         :param segment_file: a single segment file or a list of segment files
-        :param compressed:
-        :param invert_match:
+        :param compressed: Whether the final corpus will be compressed (`True`) or not (`False`).
+        :param invert_match: If `True`, :paramref:`segment_files` will declare the segments
+            that are removed from the final corpus.
+            If `False`, :paramref:`segment_files` will declare the segments that are allowed in the final corpus.
+
+            Default value: `False`.
         :param delete_empty_recordings: if true, empty recordings will be removed
         """
         self.bliss_corpus = bliss_corpus
@@ -469,6 +489,7 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
         "delete_empty_recordings": False,
         "segment_oov_tolerance": None,
         "recording_oov_tolerance": 1.0,
+        "log_oov_list": False,
     }
 
     def __init__(
@@ -480,6 +501,7 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
         delete_empty_recordings: bool = False,
         segment_oov_tolerance: Optional[float] = None,
         recording_oov_tolerance: float = 1.0,
+        log_oov_list: bool = False,
     ):
         """
         :param bliss_corpus:
@@ -491,6 +513,7 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
             A value of 0.0 means no single OOV word is allowed, 1.0 means everything is allowed.
         :param maximal percentage of high word OOV rate segments for a recording to be kept.
             A value of 0.0 means a single high segment with an OOV rate above the segment_oov_tolerance will cause the recording to be deleted, 1.0 means no recording will be deleted.
+        :param log_oov_list: whether to output a log containing all OOVs and their frequencies
         """
         self.corpus = bliss_corpus
         self.lexicon = bliss_lexicon
@@ -502,10 +525,13 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
         self.delete_empty_recordings = delete_empty_recordings
         self.segment_oov_tolerance = segment_oov_tolerance
         self.recording_oov_tolerance = recording_oov_tolerance
+        self.log_oov_list = log_oov_list
 
         self.out_corpus = self.output_path("corpus.xml.gz", cached=True)
         if self.delete_empty_recordings:
             self.out_removed_recordings = self.output_path("removed_recordings.log")
+        if self.log_oov_list:
+            self.out_oov_list = self.output_path("oov.log")
 
     def tasks(self):
         yield Task("run", resume="run", mini_task=True)
@@ -530,28 +556,48 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
         c.load(self.corpus.get_path())
         num_segments_per_recording = {r.fullname(): len(r.segments) for r in c.all_recordings()}
 
-        def unknown_filter(corpus: corpus.Corpus, recording: corpus.Recording, segment: corpus.Segment) -> bool:
-            """
-            :param corpus: needed to match the filter signature
-            :param recording: needed to match the filter signature
-            :param segment: segment to filter
-            :return: whether the orth of segment contains at least one known word (all_unknown = True) or
-                     whether all orths are in the lexicon (all_unknown = False)
-            """
-            orth = segment.orth
-            if not orth:
-                return True
-            words = [maybe_to_lower(o) for o in orth.strip().split(" ")]
-            num_oov_words = sum(1 if w not in vocabulary else 0 for w in words)
+        # use var name instead of attribute to avoid problem with name scope
+        log_oov_list = self.log_oov_list
+        all_unknown = self.all_unknown
+        segment_oov_tolerance = self.segment_oov_tolerance
 
-            if self.segment_oov_tolerance is None:
-                if self.all_unknown:
-                    return num_oov_words < len(words)
+        class UnknownFilter:
+            """
+            Stateful callable to filter the corpus and potentially record all OOV
+            """
+
+            def __init__(self):
+                self.oov_counts = Counter()
+
+            def __call__(self, corpus: corpus.Corpus, recording: corpus.Recording, segment: corpus.Segment) -> bool:
+                """
+                :param corpus: needed to match the filter signature
+                :param recording: needed to match the filter signature
+                :param segment: segment to filter
+                :return: whether the orth of segment contains at least one known word (all_unknown = True) or
+                         whether all orths are in the lexicon (all_unknown = False)
+                """
+                orth = segment.orth
+                if not orth:
+                    return True
+
+                words = [maybe_to_lower(o) for o in orth.strip().split(" ")]
+                oov_words = [word for word in words if word not in vocabulary]
+
+                if log_oov_list:
+                    self.oov_counts.update(oov_words)
+
+                num_oov_words = len(oov_words)
+
+                if segment_oov_tolerance is None:
+                    if all_unknown:
+                        return num_oov_words < len(words)
+                    else:
+                        return num_oov_words == 0
                 else:
-                    return num_oov_words == 0
-            else:
-                return num_oov_words <= len(words) * self.segment_oov_tolerance
+                    return num_oov_words <= len(words) * segment_oov_tolerance
 
+        unknown_filter = UnknownFilter()
         c.filter_segments(unknown_filter)
 
         if self.recording_oov_tolerance < 1.0:
@@ -567,6 +613,11 @@ class FilterCorpusRemoveUnknownWordSegmentsJob(Job):
         if self.delete_empty_recordings:
             # Remove the recordings without segments due to the filtering.
             _delete_empty_recordings(c, self.out_removed_recordings.get_path())
+
+        if self.log_oov_list:
+            with open(self.out_oov_list.get_path(), "w") as f:
+                for word, frequency in unknown_filter.oov_counts.most_common():
+                    f.write(f"{word}: {frequency}\n")
 
         c.dump(self.out_corpus.get_path())
 
