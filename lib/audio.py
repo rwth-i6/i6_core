@@ -161,7 +161,7 @@ def decode_audio(
     which then needs ffmpeg and ffprobe on the `PATH`. Both use ffmpeg's decoders and resampler.
 
     :param sample_rate: the audio is resampled to this rate
-    :param start_seconds: decoding starts at this time
+    :param start_seconds: decoding starts at this time, counted from the first sample of the stream
     :param max_seconds: only `max_seconds` of the audio from `start_seconds` on are decoded, None for all of it
     :return: (T, C) float32 waveform
     """
@@ -174,8 +174,10 @@ def decode_audio(
         if start_seconds == 0.0 and max_seconds is None:
             samples = decoder.get_all_samples()
         else:
-            stop_seconds = start_seconds + max_seconds if max_seconds is not None else None
-            samples = decoder.get_samples_played_in_range(start_seconds=start_seconds, stop_seconds=stop_seconds)
+            # torchcodec counts from timestamp 0, mp3 streams begin later
+            start = start_seconds + (decoder.metadata.begin_stream_seconds or 0.0)
+            stop = start + max_seconds if max_seconds is not None else None
+            samples = decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=stop)
         wav = samples.data.numpy()  # (C, T)
     except Exception:
         _log_torchcodec_failure(audio_file)

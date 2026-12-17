@@ -79,3 +79,20 @@ def test_decode_audio_windows():
             audio_file, sample_rate=SAMPLE_RATE, duration=2.0, num_windows=2, window_seconds=1.0
         )
         np.testing.assert_allclose(whole, wav, atol=1e-6)
+
+
+def test_decode_audio_start_seconds_mp3():
+    wav = np.random.default_rng(0).normal(scale=0.1, size=(10 * SAMPLE_RATE, 1)).astype(np.float32)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        audio_file = os.path.join(tmpdir, "audio.mp3")
+        try:
+            sf.write(audio_file, wav, SAMPLE_RATE)
+            whole = decode_audio(audio_file, sample_rate=SAMPLE_RATE)
+        except Exception:
+            pytest.skip("cannot write or decode mp3")
+
+        for start in (0, 5):
+            part = decode_audio(audio_file, sample_rate=SAMPLE_RATE, start_seconds=float(start), max_seconds=2.0)
+            assert part.shape == (2 * SAMPLE_RATE, 1)
+            expected = whole[start * SAMPLE_RATE : (start + 2) * SAMPLE_RATE]
+            assert np.corrcoef(part[:, 0], expected[:, 0])[0, 1] > 0.95
