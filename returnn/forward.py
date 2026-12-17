@@ -1009,19 +1009,20 @@ def _worker_run_item_in_process(state, item):
         rnn_main.init(config_filename=item["config"], extra_greeting="BatchedReturnnForward: persistent worker")
         assert rnn_main.config.value("task", "train") == "forward", "persistent workers need task=forward"
         rnn_main.engine.init_network_from_config(rnn_main.config)
-        forward_data = rnn_main.config.opt_typed_value("forward_data")
+        item_config = rnn_main.config
     else:
         item_config = Config()
         item_config.load_file(item["config"])
-        forward_data = item_config.opt_typed_value("forward_data")
-        rnn_main.config.set("forward_data", forward_data)
+        rnn_main.config.set("forward_data", item_config.opt_typed_value("forward_data"))
+    forward_data = item_config.opt_typed_value("forward_data")
     assert isinstance(forward_data, dict), "item %s: forward_data must be a dataset dict" % item["key"]
 
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)  # the forward callback writes its output file(s) relative to the cwd
         try:
             dataset = rnn_main.init_dataset(forward_data)
-            forward_callback = rnn_main.config.typed_value("forward_callback")
+            # from the item's own config: a callback object in the config is then a new one for each item
+            forward_callback = item_config.typed_value("forward_callback")
             assert forward_callback, "no forward_callback specified"
             if callable(forward_callback):
                 forward_callback = forward_callback()

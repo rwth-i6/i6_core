@@ -78,7 +78,9 @@ _RETURNN_STUB = {
 
             def forward_with_callback(self, *, dataset, callback, allow_skipping_seqs):
                 assert dataset != "fail"
+                callback.num_calls += 1
                 res = {
+                    "callback_num_calls": callback.num_calls,
                     "pid": os.getpid(),
                     "gpu": os.environ["CUDA_VISIBLE_DEVICES"],
                     "model": self.model,
@@ -105,7 +107,9 @@ _RETURNN_STUB = {
             init(sys.argv[1])
             engine.init_network_from_config(config)
             engine.forward_with_callback(
-                dataset=init_dataset(config.value("forward_data")), callback=None, allow_skipping_seqs=False
+                dataset=init_dataset(config.value("forward_data")),
+                callback=config.value("forward_callback"),
+                allow_skipping_seqs=False,
             )
             finalize()
         """,
@@ -144,7 +148,8 @@ def _job_dir(*, fail=()):
                 config = os.path.join(job_dir, "items", key, "returnn.config")
                 os.makedirs(os.path.dirname(config))
                 with open(config, "w") as f:
-                    f.write(f"task = 'forward'\nmodel = {model!r}\nforward_callback = 'callback'\n")
+                    f.write(f"task = 'forward'\nmodel = {model!r}\n")
+                    f.write("class Callback:\n    num_calls = 0\n\nforward_callback = Callback()\n")
                     f.write(f"forward_data = {{'name': {'fail' if key in fail else data!r}}}\n")
                 items.append(
                     {
@@ -206,6 +211,7 @@ def test_batched_forward_persistent_workers():
         assert all(len(models) == 1 for models in models_by_pid.values())  # a process never switches the model
         assert len(models_by_pid) < len(items)
         assert len({tuple(res["rnd"]) for res in results}) == 1  # does not depend on the items before
+        assert all(res["callback_num_calls"] == 1 for res in results)  # a new callback object for each item
 
 
 def test_batched_forward_item_fails():
