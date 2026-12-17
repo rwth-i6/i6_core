@@ -42,7 +42,7 @@ jobs:
           pip install .
           cd ..
           pip install pytest
-          sudo apt update && sudo apt install -y libsndfile1
+          sudo apt update && sudo apt install -y libsndfile1 ffmpeg
           pip install -r i6_core/requirements.txt
           pip install -r returnn/requirements.txt
       - name: Run tests

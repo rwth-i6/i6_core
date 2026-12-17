@@ -1,9 +1,19 @@
+import faulthandler
+import json
+import logging
 import os
+import shutil
+import signal
 import tempfile
 from typing import Any, Dict, Tuple
+
+import numpy as np
 import pytest
+import soundfile as sf
 from sisyphus import setup_path, tk
-from i6_core.corpus.transform import MergeCorporaJob, MergeStrategy
+
+from i6_core.corpus.transform import AddSegmentPerChannelJob, MergeCorporaJob, MergeStrategy
+import i6_core.lib.audio as libaudio
 import i6_core.lib.corpus as libcorpus
 
 
@@ -445,3 +455,220 @@ def test_merge_corpora_job_merge_concatenate():
         }
         print(expected_merged_corpus_structure)
         _CorpusCreatorHelper._check_corpus_with_structure(merged_corpus, expected_merged_corpus_structure)
+
+
+SAMPLE_RATE = 16000
+
+
+@pytest.fixture
+def audio_dir(tmp_path):
+    """
+    Directory with one wav file per case of `AddSegmentPerChannelJob`.
+    """
+    rng = np.random.default_rng(0)
+    noise = rng.normal(scale=0.1, size=(2 * SAMPLE_RATE, 2)).astype(np.float32)
+    audio = {
+        "mono": noise[:, :1],
+        "copies": np.repeat(noise[:, :1], 2, axis=1),
+        "stereo": noise,
+        "silent_left": np.stack([np.zeros_like(noise[:, 0]), noise[:, 0]], axis=1),
+        "empty": noise[:0],
+    }
+    for name, wav in audio.items():
+        sf.write(tmp_path / f"{name}.wav", wav, SAMPLE_RATE, subtype="FLOAT")
+    (tmp_path / "broken.wav").write_bytes(b"not audio")
+    (tmp_path / "zero_bytes.wav").write_bytes(b"")
+    try:
+        libaudio.audio_info(str(tmp_path / "mono.wav"))
+        libaudio.decode_audio(str(tmp_path / "mono.wav"), sample_rate=SAMPLE_RATE, max_seconds=1.0)
+    except Exception:
+        pytest.skip("neither torchcodec nor the ffmpeg CLI can decode audio")
+    return tmp_path
+
+
+def _add_segment_per_channel_job(audio_dir, names, *, subcorpus_names=(), with_segments=False, num_workers=2):
+    def add_recordings(c, names):
+        for name in names:
+            recording = libcorpus.Recording()
+            recording.name = name
+            recording.audio = str(audio_dir / f"{name}.wav")
+            if with_segments:
+                segment = libcorpus.Segment(start=0.0, end=1.0)
+                segment.name = "1"
+                recording.add_segment(segment)
+            c.add_recording(recording)
+
+    c = libcorpus.Corpus()
+    c.name = "test"
+    add_recordings(c, names)
+    if subcorpus_names:
+        sub = libcorpus.Corpus()
+        sub.name = "sub"
+        add_recordings(sub, subcorpus_names)
+        c.add_subcorpus(sub)
+    c.dump(str(audio_dir / "in.xml.gz"))
+
+    job = AddSegmentPerChannelJob(corpus=Path(str(audio_dir / "in.xml.gz")))
+    job.rqmt["cpu"] = num_workers
+    job.out_corpus = Path(str(audio_dir / "out.xml.gz"))
+    job.out_summary = Path(str(audio_dir / "summary.json"))
+    return job
+
+
+def _run_add_segment_per_channel_job(job):
+    """
+    :return: {recording fullname: tracks}, and the summary
+    """
+    job.run()
+    c = libcorpus.Corpus()
+    c.load(job.out_corpus.get_path())
+    for r in c.all_recordings():
+        assert [s.name for s in r.segments] == [str(i + 1) for i in range(len(r.segments))]
+        assert all(s.start == 0.0 and s.end == pytest.approx(2.0, abs=1e-3) for s in r.segments)
+    with open(job.out_summary.get_path()) as f:
+        summary = json.load(f)
+    return {r.fullname(): [s.track for s in r.segments] for r in c.all_recordings()}, summary
+
+
+@pytest.mark.parametrize("decoder", ["default", "ffmpeg"])
+def test_add_segment_per_channel(audio_dir, monkeypatch, decoder):
+    if decoder == "ffmpeg":
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            pytest.skip("no ffmpeg CLI")
+        monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: None)
+
+    # not sorted, the order is kept
+    job = _add_segment_per_channel_job(
+        audio_dir,
+        ["stereo", "broken", "copies", "zero_bytes", "mono"],
+        subcorpus_names=["silent_left", "empty"],
+    )
+    tracks, summary = _run_add_segment_per_channel_job(job)
+    assert list(tracks.items()) == [
+        ("test/stereo", [0, 1]),
+        ("test/copies", [0]),
+        ("test/mono", [0]),
+        ("test/sub/silent_left", [1]),
+    ]
+    assert summary["recordings"] == 4
+    assert summary["hours"] == pytest.approx(4 * 2.0 / 3600, rel=1e-3)
+    assert summary["tracks"] == {"1ch_1tracks": 1, "2ch_1tracks": 2, "2ch_2tracks": 1}
+    assert [e["name"] for e in summary["unreadable"]] == ["broken", "zero_bytes"]
+    assert all(e["error"] and e["audio"] == str(audio_dir / f"{e['name']}.wav") for e in summary["unreadable"])
+    assert summary["empty"] == [{"name": "empty", "audio": str(audio_dir / "empty.wav")}]
+
+
+def test_add_segment_per_channel_existing_segments(audio_dir):
+    job = _add_segment_per_channel_job(audio_dir, ["mono"], with_segments=True)
+    with pytest.raises(AssertionError, match="already has segments"):
+        job.run()
+
+
+def test_add_segment_per_channel_missing_file(audio_dir):
+    job = _add_segment_per_channel_job(audio_dir, ["mono", "missing", "stereo"])
+    with pytest.raises(RuntimeError, match="probing failed at .*missing.wav"):
+        job.run()
+
+
+def test_add_segment_per_channel_no_usable_file(audio_dir):
+    job = _add_segment_per_channel_job(audio_dir, ["broken", "empty"])
+    with pytest.raises(AssertionError, match="no audio file could be decoded"):
+        job.run()
+    with open(job.out_summary.get_path()) as f:
+        summary = json.load(f)
+    assert summary["recordings"] == 0
+    assert len(summary["unreadable"]) == len(summary["empty"]) == 1
+
+
+def _kill_at(monkeypatch, names, signum):
+    """
+    Lets `audio_info` kill its own process for some files. The forked worker inherits this.
+    """
+    audio_info = libaudio.audio_info
+
+    def audio_info_or_die(audio_file):
+        if os.path.basename(audio_file) in [f"{name}.wav" for name in names]:
+            faulthandler.disable()  # enabled by pytest, would dump the stack
+            os.kill(os.getpid(), signum)
+        return audio_info(audio_file)
+
+    monkeypatch.setattr(libaudio, "audio_info", audio_info_or_die)
+
+
+@pytest.mark.parametrize("num_workers", [1, 2, 8])
+def test_add_segment_per_channel_decoder_crash(audio_dir, monkeypatch, num_workers):
+    _kill_at(monkeypatch, ["mono", "copies", "silent_left"], signal.SIGSEGV)  # first, middle and last
+    job = _add_segment_per_channel_job(audio_dir, ["mono", "stereo", "copies", "silent_left"], num_workers=num_workers)
+    tracks, summary = _run_add_segment_per_channel_job(job)
+    assert tracks == {"test/stereo": [0, 1]}
+    assert [e["name"] for e in summary["unreadable"]] == ["mono", "copies", "silent_left"]
+    assert all(e["error"] == "decoder crashed with SIGSEGV" for e in summary["unreadable"])
+
+
+def test_probe_files_order_and_crashes(monkeypatch):
+    """
+    Many files and several crashes per worker: each result belongs to its file.
+    """
+    import i6_core.corpus.transform as transform
+
+    def probe(audio_file):
+        i = int(audio_file)
+        if i % 7 == 0:
+            faulthandler.disable()
+            os.kill(os.getpid(), signal.SIGSEGV)
+        return float(i), 1, [0]
+
+    monkeypatch.setattr(transform, "_init_probe_worker", lambda log_decoder: None)
+    monkeypatch.setattr(transform, "_probe_tracks", probe)
+    for num_files in (0, 1, 100):
+        for num_workers in (1, 3, 8):
+            assert transform._probe_files([str(i) for i in range(num_files)], num_workers=num_workers) == [
+                "decoder crashed with SIGSEGV" if i % 7 == 0 else (float(i), 1, [0]) for i in range(num_files)
+            ]
+
+
+def test_add_segment_per_channel_killed(audio_dir, monkeypatch):
+    _kill_at(monkeypatch, ["stereo"], signal.SIGKILL)
+    job = _add_segment_per_channel_job(audio_dir, ["mono", "stereo"])
+    with pytest.raises(RuntimeError, match="probing failed at .*stereo.wav, exit code -9"):
+        job.run()
+
+
+@pytest.mark.parametrize("failure", ["error", "no_samples"])
+def test_add_segment_per_channel_broken_audio(audio_dir, monkeypatch, failure):
+    """
+    Good header, but the audio cannot be decoded.
+    """
+    decode_audio_windows = libaudio.decode_audio_windows
+
+    def broken_decode(audio_file, **kwargs):
+        wav, duration = decode_audio_windows(audio_file, **kwargs)
+        if os.path.basename(audio_file) == "copies.wav":
+            return wav, duration
+        if failure == "error":
+            raise RuntimeError("cannot decode")
+        return wav[:0], duration
+
+    monkeypatch.setattr(libaudio, "decode_audio_windows", broken_decode)
+    tracks, summary = _run_add_segment_per_channel_job(
+        _add_segment_per_channel_job(audio_dir, ["mono", "stereo", "copies"])
+    )
+    assert tracks == {"test/copies": [0]}
+    assert [e["name"] for e in summary["unreadable"]] == ["mono", "stereo"]
+
+
+def test_probe_worker_decoder_warning(monkeypatch, caplog):
+    from i6_core.corpus.transform import _init_probe_worker
+
+    monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: None)
+    monkeypatch.setattr(shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    with caplog.at_level(logging.WARNING):
+        _init_probe_worker(log_decoder=False)
+        assert not caplog.records
+        _init_probe_worker(log_decoder=True)
+    assert len(caplog.records) == 1
+    assert "ffmpeg command line" in caplog.text
+
+    monkeypatch.setattr(shutil, "which", lambda tool: None)
+    with pytest.raises(RuntimeError, match="ffmpeg and ffprobe not found"):
+        _init_probe_worker(log_decoder=True)
