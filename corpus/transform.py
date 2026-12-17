@@ -756,7 +756,7 @@ def _probe_tracks(audio_file: str, *, window_kwargs: dict, channel_kwargs: dict)
         if duration <= 0.0:
             return duration, num_channels, []
         # also for mono files, to find those with a good header but broken audio
-        wav = decode_audio_windows(audio_file, duration=duration, **window_kwargs)  # (T, C)
+        wav, duration = decode_audio_windows(audio_file, duration=duration, **window_kwargs)  # (T, C)
         return duration, num_channels, distinct_channels(wav, **channel_kwargs)
     except (OSError, MemoryError):
         raise
@@ -862,7 +862,8 @@ class AddSegmentPerChannelJob(Job):
 
     The duration is read from the file header (see `audio_info`). Only `channel_check_windows` windows of together
     `channel_check_seconds`, spread from the start to the end of the file, are decoded, so long files need little
-    memory, but damage between the windows is not noticed.
+    memory, but damage between the windows is not noticed. If the window at the end shows that the duration is wrong,
+    e.g. since the header only has an estimate, the whole file is decoded to measure it.
 
     The files are probed by one worker process per cpu in `rqmt`.
 

@@ -642,12 +642,12 @@ def test_add_segment_per_channel_broken_audio(audio_dir, monkeypatch, failure):
     decode_audio_windows = libaudio.decode_audio_windows
 
     def broken_decode(audio_file, **kwargs):
-        wav = decode_audio_windows(audio_file, **kwargs)
+        wav, duration = decode_audio_windows(audio_file, **kwargs)
         if os.path.basename(audio_file) == "copies.wav":
-            return wav
+            return wav, duration
         if failure == "error":
             raise RuntimeError("cannot decode")
-        return wav[:0]
+        return wav[:0], duration
 
     monkeypatch.setattr(libaudio, "decode_audio_windows", broken_decode)
     tracks, summary = _run_add_segment_per_channel_job(

@@ -1,6 +1,9 @@
 import os
+import shutil
 import signal
+import subprocess as sp
 import tempfile
+import types
 
 import numpy as np
 import pytest
@@ -102,17 +105,19 @@ def test_decode_audio_windows():
         assert first.shape == (SAMPLE_RATE // 2, 2)
         assert distinct_channels(first, **CHANNEL_KWARGS) == [0]
 
-        windows = decode_audio_windows(
+        windows, duration = decode_audio_windows(
             audio_file, sample_rate=SAMPLE_RATE, duration=2.0, num_windows=3, window_seconds=0.25
         )
         assert windows.shape == (3 * SAMPLE_RATE // 4, 2)
+        assert duration == 2.0
         np.testing.assert_allclose(windows[-SAMPLE_RATE // 4 :], wav[-SAMPLE_RATE // 4 :], atol=1e-6)
         assert distinct_channels(windows, **CHANNEL_KWARGS) == [0, 1]
 
-        whole = decode_audio_windows(
+        whole, duration = decode_audio_windows(
             audio_file, sample_rate=SAMPLE_RATE, duration=2.0, num_windows=2, window_seconds=1.0
         )
         np.testing.assert_allclose(whole, wav, atol=1e-6)
+        assert duration == 2.0
 
 
 def test_decode_audio_start_seconds_mp3():
@@ -130,3 +135,84 @@ def test_decode_audio_start_seconds_mp3():
             assert part.shape == (2 * SAMPLE_RATE, 1)
             expected = whole[start * SAMPLE_RATE : (start + 2) * SAMPLE_RATE]
             assert np.corrcoef(part[:, 0], expected[:, 0])[0, 1] > 0.95
+
+
+@pytest.mark.parametrize("num_windows", [1, 3])
+@pytest.mark.parametrize("header_duration", [4.0, 8.0, 9.8, 10.0, 10.2, 12.0, 100.0])
+def test_decode_audio_windows_wrong_duration(tmp_path, monkeypatch, header_duration, num_windows):
+    wav = np.random.default_rng(0).normal(scale=0.1, size=(10 * SAMPLE_RATE, 1)).astype(np.float32)
+    audio_file = str(tmp_path / "audio.wav")
+    sf.write(audio_file, wav, SAMPLE_RATE, subtype="FLOAT")
+    try:
+        decode_audio(audio_file, sample_rate=SAMPLE_RATE, max_seconds=0.1)
+    except Exception:
+        pytest.skip("neither torchcodec nor the ffmpeg CLI can decode audio")
+
+    measured = []
+    decoded_duration = libaudio._decoded_duration
+    monkeypatch.setattr(libaudio, "_decoded_duration", lambda f: measured.append(f) or decoded_duration(f))
+    windows, duration = decode_audio_windows(
+        audio_file, sample_rate=SAMPLE_RATE, duration=header_duration, num_windows=num_windows, window_seconds=1.0
+    )
+    if abs(header_duration - 10.0) < 0.5:  # within the tolerance, the whole file is not decoded
+        assert not measured
+        assert duration == header_duration
+    else:
+        assert measured == [audio_file]
+        assert duration == pytest.approx(10.0, abs=0.01)
+        assert len(windows) == pytest.approx(num_windows * SAMPLE_RATE, abs=0.01 * SAMPLE_RATE)
+        np.testing.assert_allclose(windows[-SAMPLE_RATE // 2 :], wav[-SAMPLE_RATE // 2 :], atol=1e-6)
+
+
+def test_torchcodec_first_audio_stream(monkeypatch):
+    """
+    A file with a video and two audio streams, of which torchcodec prefers the last.
+    """
+
+    class Decoder:
+        def __init__(self, audio_file, *, stream_index=2):
+            if stream_index == 0:
+                raise ValueError("not an audio stream")
+            self.stream_index = stream_index
+            self.metadata = types.SimpleNamespace(duration_seconds_from_header=1.0, num_channels=stream_index)
+
+    monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: Decoder)
+    assert audio_info("x.mkv") == (1.0, 1)
+
+
+@pytest.mark.parametrize("decoder", ["default", "ffmpeg"])
+def test_first_audio_stream(tmp_path, monkeypatch, decoder):
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("no ffmpeg CLI")
+    if decoder == "ffmpeg":
+        monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: None)
+    for num_channels in (1, 2):
+        sf.write(tmp_path / f"{num_channels}.wav", _noise(num_channels), SAMPLE_RATE)
+    audio_file = str(tmp_path / "audio.mka")
+    cmd = ["ffmpeg", "-v", "error", "-i", str(tmp_path / "1.wav"), "-i", str(tmp_path / "2.wav")]
+    cmd += ["-map", "0", "-map", "1", "-disposition:a:0", "0", "-disposition:a:1", "default", audio_file]
+    sp.run(cmd, check=True)
+    assert audio_info(audio_file)[1] == 1
+    assert decode_audio(audio_file, sample_rate=SAMPLE_RATE).shape[1] == 1
+
+
+def test_decode_audio_start_seconds_old_torchcodec(monkeypatch):
+    """
+    torchcodec before 0.9 has no `begin_stream_seconds` for audio.
+    """
+    requested = []
+
+    class Decoder:
+        stream_index = 0
+        metadata = types.SimpleNamespace(begin_stream_seconds_from_header=0.25)
+
+        def __init__(self, audio_file, *, sample_rate):
+            pass
+
+        def get_samples_played_in_range(self, start_seconds, stop_seconds):
+            requested.append((start_seconds, stop_seconds))
+            return types.SimpleNamespace(data=types.SimpleNamespace(numpy=lambda: np.zeros((1, 8), dtype=np.float32)))
+
+    monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: Decoder)
+    assert decode_audio("x.mp3", sample_rate=8, start_seconds=5.0, max_seconds=1.0).shape == (8, 1)
+    assert requested == [(5.25, 6.25)]

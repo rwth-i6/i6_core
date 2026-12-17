@@ -81,6 +81,9 @@ def compute_rec_duration(audio_file: str) -> float:
 # signals a decoder dies from because of the file it decodes, unlike e.g. SIGKILL when out of memory
 CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGILL})
 
+# In seconds. The header and the decoded audio differ slightly also if both are right, e.g. by the encoder delay.
+_DURATION_TOLERANCE = 0.5
+
 _torchcodec_failures = 0  # per process, to log the traceback only once
 
 
@@ -99,6 +102,25 @@ def _torchcodec_audio_decoder():
         _log_torchcodec_failure(None)
         return None
     return AudioDecoder
+
+
+def _open_torchcodec(audio_file: str, **kwargs):
+    """
+    Opens the first audio stream, like `a:0` of the ffmpeg CLI. By default, torchcodec picks FFmpeg's "best"
+    stream instead, which can be a later one.
+
+    :param kwargs: for torchcodec's `AudioDecoder`
+    :return: torchcodec's `AudioDecoder`
+    """
+    AudioDecoder = _torchcodec_audio_decoder()
+    decoder = AudioDecoder(audio_file, **kwargs)
+    # The index counts streams of all types. It is 0 for ordinary audio files, which are then opened only once.
+    for stream_index in range(decoder.stream_index):
+        try:
+            return AudioDecoder(audio_file, stream_index=stream_index, **kwargs)
+        except Exception:  # not an audio stream, the error type depends on the torchcodec version
+            continue
+    return decoder
 
 
 def _log_torchcodec_failure(audio_file: str | None):
@@ -133,13 +155,16 @@ def audio_info(audio_file: str) -> tuple[float, int]:
     else with ffprobe, which then needs to be on the `PATH`. Without a duration in the header, the audio
     is decoded (at a low sample rate) to measure it.
 
+    The duration can be wrong, e.g. FFmpeg only estimates it from the bitrate for raw AAC and for VBR mp3 without
+    a Xing header. `decode_audio_windows` checks it.
+
     :return: duration in seconds and number of channels
     """
     AudioDecoder = _torchcodec_audio_decoder()
     torchcodec_error = None
     if AudioDecoder is not None:
         try:
-            metadata = AudioDecoder(audio_file).metadata
+            metadata = _open_torchcodec(audio_file).metadata
         except Exception as e:
             _log_torchcodec_failure(audio_file)
             torchcodec_error = e
@@ -188,16 +213,16 @@ def decode_audio(
     :return: (T, C) float32 waveform
     """
     kwargs = {"sample_rate": sample_rate, "start_seconds": start_seconds, "max_seconds": max_seconds}
-    AudioDecoder = _torchcodec_audio_decoder()
-    if AudioDecoder is None:
+    if _torchcodec_audio_decoder() is None:
         return _decode_audio_ffmpeg(audio_file, **kwargs)
     try:
-        decoder = AudioDecoder(audio_file, sample_rate=sample_rate)
+        decoder = _open_torchcodec(audio_file, sample_rate=sample_rate)
         if start_seconds == 0.0 and max_seconds is None:
             samples = decoder.get_all_samples()
         else:
-            # torchcodec counts from timestamp 0, mp3 streams begin later
-            start = start_seconds + (decoder.metadata.begin_stream_seconds or 0.0)
+            # torchcodec counts from timestamp 0, mp3 streams begin later. Not `begin_stream_seconds`: torchcodec
+            # before 0.9 does not have it for audio, and in 0.9 and 0.10 it is always 0 here.
+            start = start_seconds + (decoder.metadata.begin_stream_seconds_from_header or 0.0)
             stop = start + max_seconds if max_seconds is not None else None
             samples = decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=stop)
         wav = samples.data.numpy()  # (C, T)
@@ -237,23 +262,52 @@ def _decode_audio_ffmpeg(
 
 def decode_audio_windows(
     audio_file: str, *, sample_rate: int, duration: float, num_windows: int, window_seconds: float
-) -> np.ndarray:
+) -> tuple[np.ndarray, float]:
     """
     Decodes `num_windows` windows spread evenly from the start to the end of the audio, e.g. at the start,
-    middle and end for 3, or all of it if it is not longer than the windows together.
+    middle and end for 3 (only at the end for 1), or all of it if it is not longer than the windows together.
+
+    Also checks `duration`, and corrects it if it is wrong.
 
     :param duration: duration of the audio in seconds, e.g. from `audio_info`
-    :return: (T, C) float32 waveform of the windows, concatenated
+    :return: (T, C) float32 waveform of the windows, concatenated, and the duration in seconds
     """
+    # The duration in the header can be wrong: for some formats it is only an estimate (see `audio_info`), and
+    # truncated files can still have their original one. Decoding every file as a whole to measure it would be too
+    # slow for many long files, so the window at the end, which is needed anyway, is used as a check. It is
+    # requested a bit longer than needed, so that
+    #   - it has `window_seconds` of audio if the duration is right, since the audio then ends there,
+    #   - it has less, or cannot be decoded at all, if the audio ends earlier,
+    #   - it has more if the audio goes on.
+    # Only in the last two cases the whole file is decoded, to measure the duration.
+    if duration > num_windows * window_seconds:
+        try:
+            last = decode_audio(
+                audio_file,
+                sample_rate=sample_rate,
+                start_seconds=duration - window_seconds,
+                max_seconds=window_seconds + 2 * _DURATION_TOLERANCE,
+            )
+        except (OSError, MemoryError):  # says nothing about the file
+            raise
+        except Exception:  # torchcodec raises if there is no audio after the start
+            last = None
+        if last is None or abs(len(last) / sample_rate - window_seconds) > _DURATION_TOLERANCE:
+            measured = _decoded_duration(audio_file)
+            logging.warning(f"duration is {measured:.2f} s, not {duration:.2f} s as in the header: {audio_file}")
+            duration = measured
+            last = None
     if duration <= num_windows * window_seconds:
-        return decode_audio(audio_file, sample_rate=sample_rate)
-    starts = np.linspace(0.0, duration - window_seconds, num_windows)
-    return np.concatenate(
-        [
-            decode_audio(audio_file, sample_rate=sample_rate, start_seconds=float(start), max_seconds=window_seconds)
-            for start in starts
-        ]
-    )  # (T, C)
+        wav = decode_audio(audio_file, sample_rate=sample_rate)
+        return wav, len(wav) / sample_rate  # exact, so no check is needed
+
+    starts = [float(start) for start in np.linspace(duration - window_seconds, 0.0, num_windows)][::-1]
+    kwargs = {"sample_rate": sample_rate, "max_seconds": window_seconds}
+    windows = [decode_audio(audio_file, start_seconds=start, **kwargs) for start in starts[:-1]]
+    if last is None:
+        last = decode_audio(audio_file, start_seconds=starts[-1], **kwargs)
+    windows.append(last[: round(window_seconds * sample_rate)])
+    return np.concatenate(windows), duration  # (T, C)
 
 
 def distinct_channels(wav: np.ndarray, *, max_correlation: float, min_rms_ratio: float) -> list[int]:
