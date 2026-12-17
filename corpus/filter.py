@@ -270,9 +270,15 @@ class FilterSegmentsByAlignmentConfidenceJob(Job):
             for segment in filtered_segments:
                 segment_file.write(segment + "\n")
 
+    _plot_ylabel = "Number of Segments"
+
     def _plot(self, recording_dict: Dict[str, List[Tuple[str, float]]]):
         """
-        Plots the individual segment alignment scores.
+        Plots a histogram of the scores from :meth:`_get_alignment_scores_array`, before filtering.
+
+        The X range spans the 1st to 99th percentile of the scores. Scores outside it are counted in the edge bins,
+        so outliers such as alignments that did not reach a final state don't squash the histogram.
+        For more customizable plotting, use :class:`i6_core.mm.alignment.PlotAlignmentJob` instead.
 
         :param recording_dict: Dictionary of recording full names to list of (segment full name, alignment score).
         """
@@ -282,11 +288,10 @@ class FilterSegmentsByAlignmentConfidenceJob(Job):
         matplotlib.use("Agg")
 
         score_np = self._get_alignment_scores_array(recording_dict)
-
-        # Before filtering.
-        plt.hist(score_np, bins=100)
+        low, high = np.percentile(score_np, [1, 99])
+        plt.hist(np.clip(score_np, low, high), bins=100, range=(low, high))
         plt.xlabel("Average Maximum-Likelihood Score")
-        plt.ylabel("Number of Segments")
+        plt.ylabel(self._plot_ylabel)
         plt.title("Histogram of Alignment Scores")
         plt.savefig(fname=self.out_plot_avg.get_path())
 
@@ -300,7 +305,8 @@ class FilterSegmentsByAlignmentConfidenceJob(Job):
         avg_score_threshold = self._get_avg_score_threshold(recording_dict)
         filtered_segments = self._filter_segments(recording_dict, avg_score_threshold)
         self._write_output_segment_files(filtered_segments)
-        self._plot(recording_dict)
+        if self.plot:
+            self._plot(recording_dict)
 
 
 class FilterRecordingsByAlignmentConfidenceJob(FilterSegmentsByAlignmentConfidenceJob):
@@ -309,6 +315,8 @@ class FilterRecordingsByAlignmentConfidenceJob(FilterSegmentsByAlignmentConfiden
     However, instead of taking into account the alignment confidence of a single segment,
     take into account the average alignment confidence of the whole recording.
     """
+
+    _plot_ylabel = "Number of Recordings"
 
     def __init__(
         self,
@@ -386,33 +394,14 @@ class FilterRecordingsByAlignmentConfidenceJob(FilterSegmentsByAlignmentConfiden
 
         return filtered_segments
 
-    def _plot(self, recording_dict: Dict[str, List[Tuple[str, float]]]):
-        """
-        Plots the average recording alignment scores.
-
-        :param recording_dict: Dictionary of recording full names to list of (segment full name, alignment score).
-        """
-        import matplotlib
-        import matplotlib.pyplot as plt
-
-        matplotlib.use("Agg")
-
-        score_np = self._get_alignment_scores_array(recording_dict)
-
-        # Before filtering.
-        plt.hist(score_np, bins=100)
-        plt.xlabel("Average Maximum-Likelihood Score")
-        plt.ylabel("Number of Recordings")
-        plt.title("Histogram of Alignment Scores")
-        plt.savefig(fname=self.out_plot_avg.get_path())
-
     def run(self):
         # Alignments that haven't reached a final state can bias the mean computation, so they're removed.
         recording_dict = self._parse_alignment_logs(self.alignment_logs, remove_dnf_alignments=True)
         avg_score_threshold = self._get_avg_score_threshold(recording_dict)
         filtered_segments = self._filter_segments(recording_dict, avg_score_threshold)
         self._write_output_segment_files(filtered_segments)
-        self._plot(recording_dict)
+        if self.plot:
+            self._plot(recording_dict)
 
 
 class FilterCorpusBySegmentsJob(Job):
