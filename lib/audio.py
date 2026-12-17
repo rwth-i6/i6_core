@@ -4,6 +4,7 @@ __all__ = ["audio_info", "compute_rec_duration", "decode_audio", "decode_audio_w
 import functools
 import json
 import logging
+import signal
 import subprocess as sp
 import tempfile
 
@@ -77,6 +78,9 @@ def compute_rec_duration(audio_file: str) -> float:
             return f.frames / f.samplerate  # In seconds.
 
 
+# signals a decoder dies from because of the file it decodes, unlike e.g. SIGKILL when out of memory
+CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGILL})
+
 _torchcodec_failures = 0  # per process, to log the traceback only once
 
 
@@ -111,9 +115,12 @@ def _log_torchcodec_failure(audio_file: str | None):
 def _run_ffmpeg(cmd: list[str]) -> bytes:
     """
     :return: stdout of the ffmpeg or ffprobe command
-    :raises RuntimeError: if it fails, with its stderr
+    :raises RuntimeError: if it fails or crashes, with its stderr
+    :raises ChildProcessError: if it was killed from outside, which says nothing about the file
     """
     proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE)
+    if proc.returncode < 0 and -proc.returncode not in CRASH_SIGNALS:
+        raise ChildProcessError(f"{cmd[0]} was killed by signal {-proc.returncode}")
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"{cmd[0]} failed with exit code {proc.returncode}: {stderr}")
@@ -129,28 +136,43 @@ def audio_info(audio_file: str) -> tuple[float, int]:
     :return: duration in seconds and number of channels
     """
     AudioDecoder = _torchcodec_audio_decoder()
+    torchcodec_error = None
     if AudioDecoder is not None:
         try:
             metadata = AudioDecoder(audio_file).metadata
-        except Exception:
+        except Exception as e:
             _log_torchcodec_failure(audio_file)
+            torchcodec_error = e
         else:
             if metadata.duration_seconds_from_header is not None:
                 return float(metadata.duration_seconds_from_header), int(metadata.num_channels)
-    info = json.loads(
-        _run_ffmpeg(
+    try:
+        stdout = _run_ffmpeg(
             ["ffprobe", "-v", "error", "-select_streams", "a:0"]
             + ["-show_entries", "stream=channels,duration:format=duration", "-of", "json", audio_file]
         )
-    )
+    except FileNotFoundError:  # no ffprobe
+        if torchcodec_error is not None:
+            raise torchcodec_error from None
+        if AudioDecoder is None:
+            raise
+        return _decoded_duration(audio_file), int(metadata.num_channels)
+    info = json.loads(stdout)
     if not info.get("streams"):
         raise ValueError(f"no audio stream in {audio_file}")
     num_channels = int(info["streams"][0]["channels"])
     for duration in (info["streams"][0].get("duration"), info.get("format", {}).get("duration")):
         if duration not in (None, "N/A"):
             return float(duration), num_channels
+    return _decoded_duration(audio_file), num_channels
+
+
+def _decoded_duration(audio_file: str) -> float:
+    """
+    :return: duration in seconds, measured by decoding the whole file
+    """
     sample_rate = 1000  # only to count samples, 1 ms precision
-    return len(decode_audio(audio_file, sample_rate=sample_rate)) / sample_rate, num_channels
+    return len(decode_audio(audio_file, sample_rate=sample_rate)) / sample_rate
 
 
 def decode_audio(
@@ -179,9 +201,12 @@ def decode_audio(
             stop = start + max_seconds if max_seconds is not None else None
             samples = decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=stop)
         wav = samples.data.numpy()  # (C, T)
-    except Exception:
+    except Exception as e:
         _log_torchcodec_failure(audio_file)
-        return _decode_audio_ffmpeg(audio_file, **kwargs)
+        try:
+            return _decode_audio_ffmpeg(audio_file, **kwargs)
+        except FileNotFoundError:  # no ffmpeg or ffprobe
+            raise e from None
     return np.ascontiguousarray(wav.T)  # (C, T) -> (T, C)
 
 
@@ -241,7 +266,10 @@ def distinct_channels(wav: np.ndarray, *, max_correlation: float, min_rms_ratio:
     :param max_correlation: two channels with a higher absolute correlation are copies
     :param min_rms_ratio: channels quieter than this times the loudest channel are dropped
     :return: the channels to keep, sorted, at least one
+    :raises ValueError: if there are no samples
     """
+    if len(wav) == 0:
+        raise ValueError("no audio samples")
     wav = wav.astype(np.float64)
     wav = wav - wav.mean(0)  # (T, C)
     rms = np.sqrt((wav**2).mean(0))  # (C,)

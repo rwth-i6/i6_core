@@ -1,11 +1,13 @@
 import os
+import signal
 import tempfile
 
 import numpy as np
 import pytest
 import soundfile as sf
 
-from i6_core.lib.audio import decode_audio, decode_audio_windows, distinct_channels
+import i6_core.lib.audio as libaudio
+from i6_core.lib.audio import audio_info, decode_audio, decode_audio_windows, distinct_channels
 
 SAMPLE_RATE = 16000
 CHANNEL_KWARGS = {"max_correlation": 0.99, "min_rms_ratio": 0.01}
@@ -51,6 +53,38 @@ def test_distinct_channels_one_pair_of_copies():
     wav = _noise(3)
     wav[:, 2] = wav[:, 0]
     assert distinct_channels(wav, **CHANNEL_KWARGS) == [0, 1]
+
+
+def test_distinct_channels_no_samples():
+    for num_channels in (1, 2):
+        with pytest.raises(ValueError, match="no audio samples"):
+            distinct_channels(np.zeros((0, num_channels), dtype=np.float32), **CHANNEL_KWARGS)
+
+
+def test_run_ffmpeg_errors():
+    with pytest.raises(RuntimeError, match="exit code 3: bad file"):
+        libaudio._run_ffmpeg(["sh", "-c", "echo bad file >&2; exit 3"])
+    with pytest.raises(RuntimeError):  # crashed, probably because of the file
+        libaudio._run_ffmpeg(["sh", "-c", f"kill -{int(signal.SIGSEGV)} $$"])
+    for signum in (signal.SIGKILL, signal.SIGTERM):  # killed from outside
+        with pytest.raises(ChildProcessError):
+            libaudio._run_ffmpeg(["sh", "-c", f"kill -{int(signum)} $$"])
+
+
+def test_torchcodec_error_without_ffmpeg(monkeypatch):
+    class RejectingDecoder:
+        def __init__(self, audio_file, **kwargs):
+            raise RuntimeError("torchcodec rejects it")
+
+    def no_ffmpeg(cmd):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(libaudio, "_torchcodec_audio_decoder", lambda: RejectingDecoder)
+    monkeypatch.setattr(libaudio, "_run_ffmpeg", no_ffmpeg)
+    with pytest.raises(RuntimeError, match="torchcodec rejects it"):
+        audio_info("x.wav")
+    with pytest.raises(RuntimeError, match="torchcodec rejects it"):
+        decode_audio("x.wav", sample_rate=SAMPLE_RATE)
 
 
 def test_decode_audio_windows():

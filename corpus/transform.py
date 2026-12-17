@@ -9,14 +9,20 @@ __all__ = [
     "ApplyLexiconToCorpusJob",
     "MapRecordingsJob",
     "IntegrateContextIntoOrthJob",
+    "AddSegmentPerChannelJob",
 ]
 
 import bisect
 import collections
 import enum
+import json
 import logging
 import math
+import multiprocessing
+import multiprocessing.connection
 import os
+import shutil
+import signal
 from typing import Callable, Dict
 import wave
 import xml.etree.cElementTree as ET
@@ -712,3 +718,241 @@ class IntegrateContextIntoOrthJob(Job):
             segment.right_context_orth = None
 
         c.dump(self.out_bliss_corpus.get_path())
+
+
+def _init_probe_worker(*, log_decoder: bool):
+    """
+    Imports the decoder and limits it to one thread.
+
+    :param log_decoder: warn if torchcodec cannot be used
+    """
+    from i6_core.lib.audio import _torchcodec_audio_decoder
+
+    if _torchcodec_audio_decoder() is not None:
+        import torch
+
+        torch.set_num_threads(1)
+        return
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        raise RuntimeError(f"torchcodec cannot be imported and {' and '.join(missing)} not found, one is needed")
+    if log_decoder:
+        logging.warning("torchcodec cannot be imported, using the much slower ffmpeg command line for every file")
+
+
+def _probe_tracks(audio_file: str, *, window_kwargs: dict, channel_kwargs: dict) -> tuple[float, int, list[int]] | str:
+    """
+    :return: duration, number of channels and the tracks of the file (none if the duration is 0),
+        or the error if the file cannot be decoded
+    :raises OSError: if the file cannot be read, or a decoder process was killed from outside
+    """
+    from i6_core.lib.audio import audio_info, decode_audio_windows, distinct_channels
+
+    # a missing or unreadable file is not a corrupt one, the decoders report both alike
+    with open(audio_file, "rb") as f:
+        f.read(1)
+    try:
+        duration, num_channels = audio_info(audio_file)
+        if duration <= 0.0:
+            return duration, num_channels, []
+        # also for mono files, to find those with a good header but broken audio
+        wav = decode_audio_windows(audio_file, duration=duration, **window_kwargs)  # (T, C)
+        return duration, num_channels, distinct_channels(wav, **channel_kwargs)
+    except (OSError, MemoryError):
+        raise
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+
+def _probe_worker(receivers: list, sender, audio_files: list[str], log_decoder: bool, kwargs: dict):
+    """
+    Sends "ready" once the decoder is imported, then the result of `_probe_tracks` per file.
+
+    :param receivers: receiving ends of the pipes of all workers, inherited from the parent
+    """
+    for receiver in receivers:
+        receiver.close()  # else sending would block forever, instead of fail, if the parent dies
+    _init_probe_worker(log_decoder=log_decoder)
+    sender.send("ready")
+    for audio_file in audio_files:
+        sender.send(_probe_tracks(audio_file, **kwargs))
+    sender.close()
+
+
+def _probe_files(audio_files: list[str], *, num_workers: int, **kwargs) -> list[tuple[float, int, list[int]] | str]:
+    """
+    Runs `_probe_tracks` in `num_workers` processes, each with its own share of the files. Some corrupt files crash
+    the in-process decoder. The first file of the share without a result is then the culprit, and a new process
+    continues after it. This is why there is no `ProcessPoolExecutor`, which fails as a whole if a process dies.
+
+    :return: result of `_probe_tracks` per file, in the order of `audio_files`
+    """
+    from i6_core.lib.audio import CRASH_SIGNALS
+
+    # fork, since workers started fresh (forkserver, the default since python 3.14) run in the job's work dir,
+    # where sisyphus cannot find the recipes to import i6_core from
+    ctx = multiprocessing.get_context("fork")
+    results = [None] * len(audio_files)
+    workers = {}  # receiver -> process, indices of the files without a result
+    started = set()  # receivers of the workers that have sent "ready"
+
+    def start_worker(indices: collections.deque, *, log_decoder: bool):
+        receiver, sender = ctx.Pipe(duplex=False)
+        process = ctx.Process(
+            target=_probe_worker,
+            args=([*workers, receiver], sender, [audio_files[i] for i in indices], log_decoder, kwargs),
+            daemon=True,
+        )
+        process.start()
+        sender.close()  # else it, and its copies in later workers, would prevent the EOFError when the worker dies
+        workers[receiver] = (process, indices)
+
+    try:
+        for w in range(min(num_workers, len(audio_files))):
+            start_worker(collections.deque(range(w, len(audio_files), num_workers)), log_decoder=w == 0)
+        while workers:
+            for receiver in multiprocessing.connection.wait(list(workers)):
+                process, indices = workers[receiver]
+                try:
+                    message = receiver.recv()
+                except EOFError:
+                    pass
+                else:
+                    if receiver in started:
+                        results[indices.popleft()] = message
+                    else:
+                        started.add(receiver)  # the first message only says that the worker has started
+                    continue
+
+                process.join()
+                del workers[receiver]
+                receiver.close()
+                if receiver not in started:
+                    raise RuntimeError(
+                        f"a probe worker failed to start, exit code {process.exitcode}, see its error above"
+                    )
+                if not indices:
+                    continue  # also if the worker crashed on exit, after the last file
+                audio_file = audio_files[indices[0]]
+                if -process.exitcode not in CRASH_SIGNALS:
+                    raise RuntimeError(
+                        f"probing failed at {audio_file}, exit code {process.exitcode}, see its error above"
+                    )
+                error = f"decoder crashed with {signal.Signals(-process.exitcode).name}"
+                logging.warning(f"{error}: {audio_file}")
+                results[indices.popleft()] = error
+                if indices:
+                    start_worker(indices, log_decoder=False)
+    finally:
+        for process, _ in workers.values():  # only left if one of them failed
+            process.terminate()
+    return results
+
+
+class AddSegmentPerChannelJob(Job):
+    """
+    Adds segments `1`, `2`, ... to each recording of a corpus without segments, e.g. of
+    `i6_core.corpus.create.AudioFilesToCorpusJob`: one covering the whole file per channel that carries a
+    distinct signal, with the channel as its `track` (see `distinct_channels`). Of channels that are copies,
+    the loudest is kept, and channels that are silent next to the loudest are dropped, so mono audio and stereo
+    audio with copied channels get one segment.
+
+    Recordings whose audio file is empty or corrupt, i.e. cannot be opened or decoded, are excluded, also if the
+    file crashes the decoder. Files that are missing or cannot be read fail the job.
+
+    The duration is read from the file header (see `audio_info`). Only `channel_check_windows` windows of together
+    `channel_check_seconds`, spread from the start to the end of the file, are decoded, so long files need little
+    memory, but damage between the windows is not noticed.
+
+    The files are probed by one worker process per cpu in `rqmt`.
+
+    The audio is decoded with torchcodec if it is installed, else with the much slower ffmpeg command line.
+
+    `summary.json` holds the number of recordings, hours and tracks, and the excluded files: `unreadable` with
+    their error and `empty`. The job fails, after writing it, if no recording is left.
+    """
+
+    sample_rate = 16000
+
+    def __init__(
+        self,
+        *,
+        corpus: tk.Path,
+        channel_check_seconds: float = 60.0,
+        channel_check_windows: int = 3,
+        channel_max_correlation: float = 0.99,
+        channel_min_rms_ratio: float = 0.01,
+    ):
+        """
+        :param corpus: Bliss corpus without segments
+        :param channel_check_seconds: audio seconds used to decide which channels are distinct
+        :param channel_check_windows: number of windows the `channel_check_seconds` are split into
+        :param channel_max_correlation: channels with a higher absolute correlation are copies
+        :param channel_min_rms_ratio: channels quieter than this times the loudest channel are dropped
+        """
+        self.corpus = corpus
+        self.channel_check_seconds = channel_check_seconds
+        self.channel_check_windows = channel_check_windows
+        self.channel_max_correlation = channel_max_correlation
+        self.channel_min_rms_ratio = channel_min_rms_ratio
+
+        self.out_corpus = self.output_path("corpus.xml.gz")
+        self.out_summary = self.output_path("summary.json")
+
+        self.rqmt = {"cpu": 8, "mem": 8, "time": 8}
+
+    def tasks(self):
+        yield Task("run", rqmt=self.rqmt)
+
+    def run(self):
+        c = corpus.Corpus()
+        c.load(self.corpus.get_path())
+        recordings = list(c.all_recordings())
+        for recording in recordings:
+            assert not recording.segments, f"recording {recording.fullname()} already has segments"
+
+        probes = _probe_files(
+            [recording.audio for recording in recordings],
+            num_workers=self.rqmt["cpu"],
+            window_kwargs={
+                "sample_rate": self.sample_rate,
+                "num_windows": self.channel_check_windows,
+                "window_seconds": self.channel_check_seconds / self.channel_check_windows,
+            },
+            channel_kwargs={
+                "max_correlation": self.channel_max_correlation,
+                "min_rms_ratio": self.channel_min_rms_ratio,
+            },
+        )
+
+        summary = {"recordings": 0, "hours": 0.0, "tracks": {}, "unreadable": [], "empty": []}
+        excluded = []
+        for recording, probe in zip(recordings, probes):
+            entry = {"name": recording.name, "audio": recording.audio}
+            if isinstance(probe, str):
+                summary["unreadable"].append({**entry, "error": probe})
+                excluded.append(recording)
+                continue
+            duration, num_channels, tracks = probe
+            if not tracks:
+                summary["empty"].append(entry)
+                excluded.append(recording)
+                continue
+            for i, track in enumerate(tracks, start=1):
+                segment = corpus.Segment(start=0.0, end=duration, track=track)
+                segment.name = str(i)
+                recording.add_segment(segment)
+            summary["recordings"] += 1
+            summary["hours"] += duration / 3600
+            key = f"{num_channels}ch_{len(tracks)}tracks"
+            summary["tracks"][key] = summary["tracks"].get(key, 0) + 1
+        c.remove_recordings(excluded)
+        logging.info(
+            f"excluded {len(excluded)} of {len(recordings)} recordings: "
+            f"{len(summary['unreadable'])} unreadable, {len(summary['empty'])} empty"
+        )
+
+        with open(self.out_summary.get_path(), "wt") as f:
+            json.dump(summary, f, indent=2)
+        assert summary["recordings"] > 0, f"no audio file could be decoded, see {self.out_summary.get_path()}"
+        c.dump(self.out_corpus.get_path())
