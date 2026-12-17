@@ -127,7 +127,7 @@ class CMakeJob(Job):
         """
         :param source_folder: Source folder containing CMakeLists.txt
         :param configure_opts: Additional arguments passed to the cmake configure call,
-            e.g. ["-DCMAKE_BUILD_TYPE=Release"]
+            e.g. ["-DCMAKE_BUILD_TYPE=Release", "-G", "Ninja"]
         :param build_opts: Additional arguments passed to the "cmake --build" call, e.g. ["--target", "all"]
         :param install_opts: Additional arguments passed to the "cmake --install" call, e.g. ["--strip"]
         :param num_processes: Number of CPUs used for building
@@ -159,8 +159,6 @@ class CMakeJob(Job):
                     # Set at configure time as well, since projects may embed it, e.g. in the install RPATH
                     f"-DCMAKE_INSTALL_PREFIX={self.out_install_dir.get_path()}",
                 ]
-                if shutil.which("ninja"):  # Use Ninja build system for speedup if available
-                    configure_args.extend(["-G", "Ninja"])
                 configure_args.extend(self.configure_opts)
 
                 logging.info(f"Configuring: {' '.join(configure_args)}")
@@ -190,9 +188,10 @@ class CMakeJob(Job):
                 logging.info(f"Installing: {' '.join(install_args)}")
                 sp.run(install_args, check=True)
 
-            except Exception as e:
+            except Exception:
+                shutil.rmtree("crash_repo", ignore_errors=True)
                 shutil.copytree(build_dir, "crash_repo")
-                raise e
+                raise
 
     @classmethod
     def hash(cls, parsed_args):
