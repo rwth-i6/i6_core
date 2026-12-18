@@ -454,13 +454,12 @@ class BatchedReturnnForwardJob(Job):
     By default, each item runs as its own rnn.py process, i.e. RETURNN starts up and loads the model again for
     every item. With ``persistent_workers``, a worker keeps one RETURNN process for consecutive items whose configs
     are the same except ``forward_data`` (e.g. the test sets or data shards of one checkpoint), and it takes such
-    items first. This saves the startup time of all but the first of these items. The random generator is seeded
-    again for each item, so the result of an item does not depend on the items before it. But a forward step which
-    draws random numbers gives other numbers than without ``persistent_workers``.
+    items first. This saves the startup time of all but the first of these items. The random generator is set back
+    for each item to its state after the model init, so a forward step which draws random numbers gets the same
+    numbers as without ``persistent_workers``.
 
     Hashing: only the work items and ``returnn_python_exe`` / ``returnn_root``; how they are run (node
-    size, workers per GPU, MPS, persistent workers) does not change the result (except for the random numbers
-    with ``persistent_workers``, see above) and is not hashed.
+    size, workers per GPU, MPS, persistent workers) does not change the result and is not hashed.
     """
 
     _stop_safety_factor = 1.2  # same default as RETURNN's stop_for_resubmission_safety_factor
@@ -991,10 +990,12 @@ def _worker_run_item_in_process(state, item):
     (``engine.init_network_from_config``); this stays for all later items, whose configs are the same except
     ``forward_data`` (same signature, see :func:`_worker_main`). So per item only the dataset and
     the forward callback are created, as in RETURNN's ``execute_main_task`` for ``task="forward"``.
-    The random generator is seeded for each item, so the result does not depend on the items before.
+    The random generator of the backend (``rf.get_random_state``) is set back for each item
+    to its state after the model init, before the dataset is created,
+    so every item gets the same random numbers as in its own rnn.py process.
 
-    :param dict state: empty before the first item, then holds the worker's RETURNN working directory and the
-        original cwd
+    :param dict state: empty before the first item, then holds the worker's RETURNN working directory,
+        the original cwd and the random state after the model init
     :param dict item: manifest entry
     """
     import returnn.__main__ as rnn_main
@@ -1009,6 +1010,7 @@ def _worker_run_item_in_process(state, item):
         rnn_main.init(config_filename=item["config"], extra_greeting="BatchedReturnnForward: persistent worker")
         assert rnn_main.config.value("task", "train") == "forward", "persistent workers need task=forward"
         rnn_main.engine.init_network_from_config(rnn_main.config)
+        state["random_state"] = rf.get_random_state()
         item_config = rnn_main.config
     else:
         item_config = Config()
@@ -1020,13 +1022,13 @@ def _worker_run_item_in_process(state, item):
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)  # the forward callback writes its output file(s) relative to the cwd
         try:
+            rf.set_random_state(state["random_state"])
             dataset = rnn_main.init_dataset(forward_data)
             # from the item's own config: a callback object in the config is then a new one for each item
             forward_callback = item_config.typed_value("forward_callback")
             assert forward_callback, "no forward_callback specified"
             if callable(forward_callback):
                 forward_callback = forward_callback()
-            rf.set_random_seed(rnn_main.config.int("random_seed", 42))
             rnn_main.engine.forward_with_callback(
                 dataset=dataset,
                 callback=forward_callback,

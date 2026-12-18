@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import random
 import sys
 import tempfile
 import textwrap
@@ -190,6 +191,12 @@ def _results(items):
     return res
 
 
+def _expected_rnd():
+    rnd = random.Random(42)
+    rnd.random()  # the param init of the stub
+    return rnd.random(), rnd.random()
+
+
 def test_batched_forward_workers():
     with _job_dir() as items:
         assert _run_workers(persistent=False) == [0, 0]
@@ -197,7 +204,7 @@ def test_batched_forward_workers():
         assert [(res["model"], res["data"]) for res in results] == [(m, d) for m in _MODELS for d in _DATASETS]
         assert len({res["pid"] for res in results}) == len(items)  # one process per item
         assert {res["gpu"] for res in results} == {"0", "1"}
-        assert len({tuple(res["rnd"]) for res in results}) == 1
+        assert {tuple(res["rnd"]) for res in results} == {_expected_rnd()}
 
 
 def test_batched_forward_persistent_workers():
@@ -210,7 +217,7 @@ def test_batched_forward_persistent_workers():
             models_by_pid.setdefault(res["pid"], set()).add(res["model"])
         assert all(len(models) == 1 for models in models_by_pid.values())  # a process never switches the model
         assert len(models_by_pid) < len(items)
-        assert len({tuple(res["rnd"]) for res in results}) == 1  # does not depend on the items before
+        assert {tuple(res["rnd"]) for res in results} == {_expected_rnd()}  # as in its own process
         assert all(res["callback_num_calls"] == 1 for res in results)  # a new callback object for each item
 
 
